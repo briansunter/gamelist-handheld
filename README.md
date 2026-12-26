@@ -17,6 +17,24 @@ Browse your synced Game List collections with cover art, rate games `0–10`, ma
   <img src="docs/screenshots/06-launch-picker.png" width="49%" alt="Local ROM launch picker modal" />
 </p>
 
+<details>
+<summary><strong>More screenshots (Lists, Split View, Quick Manage, Discover, On-Screen Keyboard, Settings)</strong></summary>
+
+<p align="center">
+  <img src="docs/screenshots/02-lists.png" width="49%" alt="Lists manager showing built-in and custom collections" />
+  <img src="docs/screenshots/04-collection-split.png" width="49%" alt="Split list view with live cover and review preview" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/07-quick-manage.png" width="49%" alt="Quick Manage modal with Play on Device and Pad toggles" />
+  <img src="docs/screenshots/09-discover.png" width="49%" alt="Discover catalog browser with quick presets" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/10-osk.png" width="49%" alt="Built-in D-pad On-Screen Keyboard" />
+  <img src="docs/screenshots/08-settings.png" width="49%" alt="Settings with Large Text mode, Swap A/B, and ROM scanner" />
+</p>
+
+</details>
+
 ## Highlights
 
 - **Built for Small 4:3 Screens**: Crisp **Large Text** mode (on by default for 3.5" 640×480 panels) with a spacious 3-column cover grid, high-contrast typography, and an optional Compact 4-column mode.

@@ -12,7 +12,7 @@ mod roms;
 mod theme;
 
 use anyhow::{anyhow, Result};
-use app::{App, Modal, Tab};
+use app::{App, Modal, OskTarget, Tab};
 use gfx::Canvas;
 use input::{Button, InputEvent, RepeatTracker};
 use roms::{normalize_title, LocalRom, RomIndex};
@@ -267,8 +267,26 @@ fn render_demo_screenshots(out_dir: &PathBuf) -> Result<()> {
     render::render_app(&mut app, &mut canvas);
     canvas.save_png(&out_dir.join("08-settings.png"))?;
 
+    // 9. Discover Catalog
+    app.set_tab(Tab::Discover);
+    app.discover_selected = 1;
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("09-discover.png"))?;
+
+    // 10. Built-in On-Screen Keyboard
+    app.open_osk(
+        "Search Catalog",
+        "Type game title...",
+        "Metroid",
+        80,
+        OskTarget::CatalogSearch,
+    );
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("10-osk.png"))?;
+    app.modal = None;
+
     println!(
-        "Saved 8 Large-Text & Launcher screenshots to {}",
+        "Saved 10 Large-Text & Launcher screenshots to {}",
         out_dir.display()
     );
     Ok(())
