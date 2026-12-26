@@ -220,14 +220,31 @@ fn main() -> Result<()> {
                     "Staged update handoff at {} — applying...",
                     handoff.display()
                 );
-                let status = std::process::Command::new("/bin/bash")
-                    .arg(&handoff)
-                    .status()?;
-                if !status.success() {
-                    return Err(anyhow!("Update script exited with {status}"));
+                // Replace current process with bash via exec so exFAT never hits ETXTBSY on the running binary
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    let err = std::process::Command::new("/bin/bash")
+                        .arg("-c")
+                        .arg(format!(
+                            "/bin/bash '{}' && rm -f '{}'",
+                            handoff.display(),
+                            handoff.display()
+                        ))
+                        .exec();
+                    return Err(anyhow!("Failed to exec update handoff: {err}"));
                 }
-                let _ = std::fs::remove_file(&handoff);
-                println!("Updated cleanly to {}!", rel.tag);
+                #[cfg(not(unix))]
+                {
+                    let status = std::process::Command::new("/bin/bash")
+                        .arg(&handoff)
+                        .status()?;
+                    if !status.success() {
+                        return Err(anyhow!("Update script exited with {status}"));
+                    }
+                    let _ = std::fs::remove_file(&handoff);
+                    println!("Updated cleanly to {}!", rel.tag);
+                }
             }
             None => println!("Already up to date (v{}).", updater::CURRENT_VERSION),
         }

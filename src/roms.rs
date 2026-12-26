@@ -155,16 +155,25 @@ impl RomIndex {
         let mut scored: Vec<RomMatch> = Vec::new();
         for idx in candidates {
             let rom = &self.roms[idx];
-            let mut score =
+            let title_score =
                 score_title_match(&query_norm, &query_tokens, &rom.norm_name, &rom.tokens);
-            if score < 58 {
+            if title_score < 64 {
                 continue;
             }
-            if target_systems.contains(&rom.system) {
+            let plat_match = target_systems.contains(&rom.system);
+            // Guard against cross-platform false badges (e.g. PS5 "Marvel's Spider-Man" -> PS1 "Spider-Man")
+            if !target_systems.is_empty() && !plat_match && title_score < 92 {
+                continue;
+            }
+            let mut score = title_score;
+            if plat_match {
                 score += 14;
             }
             if rom.is_preferred_region {
                 score += 3;
+            }
+            if rom.filename.to_ascii_lowercase().ends_with(".m3u") {
+                score += 4;
             }
             scored.push(RomMatch {
                 rom: rom.clone(),
@@ -225,11 +234,15 @@ impl RomIndex {
                     best.insert(key, rom);
                 }
                 Some(prev) => {
+                    let rom_m3u = rom.filename.to_ascii_lowercase().ends_with(".m3u");
+                    let prev_m3u = prev.filename.to_ascii_lowercase().ends_with(".m3u");
                     let better = (
+                        rom_m3u,
                         rom.is_preferred_region,
                         std::cmp::Reverse(rom.filename.len()),
                         std::cmp::Reverse(rom.filename.as_str()),
                     ) > (
+                        prev_m3u,
                         prev.is_preferred_region,
                         std::cmp::Reverse(prev.filename.len()),
                         std::cmp::Reverse(prev.filename.as_str()),
@@ -290,14 +303,28 @@ pub fn igdb_platforms_for_system(system: &str) -> Vec<String> {
         "mastersystem" | "sms" => &["Sega Master System/Mark III"],
         "gamegear" | "gg" => &["Sega Game Gear"],
         "pcengine" | "pce" => &["TurboGrafx-16/PC Engine"],
+        "pcenginecd" | "pcecd" => &["TurboGrafx-16/PC Engine CD", "TurboGrafx-16/PC Engine"],
+        "sgfx" | "supergrafx" => &["PC Engine SuperGrafx"],
         "saturn" => &["Sega Saturn"],
         "dreamcast" => &["Dreamcast"],
+        "virtualboy" | "vb" => &["Virtual Boy"],
+        "atari2600" => &["Atari 2600"],
+        "atarilynx" | "lynx" => &["Atari Lynx"],
+        "atarist" => &["Atari ST/STE"],
+        "amiga" => &["Amiga"],
+        "c64" => &["Commodore C64/128/MAX"],
+        "zxspectrum" => &["ZX Spectrum"],
+        "msx" => &["MSX"],
+        "msx2" => &["MSX2", "MSX"],
+        "intellivision" => &["Intellivision"],
+        "amstradcpc" => &["Amstrad CPC"],
         "neogeo" => &["Neo Geo AES", "Neo Geo MVS", "Arcade"],
         "ngpc" => &["Neo Geo Pocket Color"],
         "ngp" => &["Neo Geo Pocket"],
         "wonderswan" | "ws" => &["WonderSwan"],
         "wonderswancolor" => &["WonderSwan Color"],
-        "arcade" | "mame" | "fbneo" => &["Arcade"],
+        "arcade" | "mame" | "fbneo" | "cps1" | "cps2" | "cps3" => &["Arcade"],
+        "dos" | "pc" => &["DOS", "PC (Microsoft Windows)"],
         _ => &[],
     };
     list.iter().map(|s| (*s).to_string()).collect()
@@ -471,7 +498,7 @@ pub fn match_roms_against_library(
         let mut cand_games: Vec<Game> = Vec::new();
         for idx in candidates {
             let (ref g_norm, ref g_toks) = norm_games[idx];
-            if score_title_match(&rom.norm_name, &rom.tokens, g_norm, g_toks) >= 70 {
+            if score_title_match(&rom.norm_name, &rom.tokens, g_norm, g_toks) >= 72 {
                 cand_games.push(library_games[idx].clone());
             }
         }
@@ -479,8 +506,19 @@ pub fn match_roms_against_library(
             continue;
         }
         let assessment = assess_rom_candidates(rom, &cand_games);
-        if !matches!(assessment, MatchAssessment::None) {
-            matched.insert(rom.dedup_key(), assessment);
+        match assessment {
+            // Only lock in library matches when platform matches (or duplicates on the SAME platform).
+            // If library only has a different-platform edition (e.g. PS2 Baldur's Gate vs GBA ROM),
+            // leave unmatched here so IGDB catalog lookup can find the exact GBA/NDS/GBC release!
+            MatchAssessment::Confident(_) => {
+                matched.insert(rom.dedup_key(), assessment);
+            }
+            MatchAssessment::NeedsReview { ref candidates, .. }
+                if candidates.iter().any(|c| c.platform_matched) =>
+            {
+                matched.insert(rom.dedup_key(), assessment);
+            }
+            _ => {}
         }
     }
     matched
@@ -577,8 +615,11 @@ fn scan_dir_for_system(
             continue;
         }
 
-        // Never offer GameList.sh itself as a launchable game
-        if sys.name == "ports" && name.eq_ignore_ascii_case("GameList.sh") {
+        // Never offer utility launchers as playable games
+        if sys.name == "ports"
+            && (name.eq_ignore_ascii_case("GameList.sh")
+                || name.eq_ignore_ascii_case("PortMaster.sh"))
+        {
             continue;
         }
 
@@ -845,11 +886,33 @@ fn short_system_label(name: &str, fullname: &str) -> String {
         "mastersystem" | "sms" => "SMS".into(),
         "gamegear" | "gg" => "GG".into(),
         "pcengine" | "pce" => "PCE".into(),
+        "pcenginecd" | "pcecd" => "PCECD".into(),
+        "sgfx" | "supergrafx" => "SGFX".into(),
         "saturn" => "SAT".into(),
         "dreamcast" => "DC".into(),
+        "virtualboy" | "vb" => "VB".into(),
+        "atari2600" => "A2600".into(),
+        "atarilynx" | "lynx" => "LYNX".into(),
+        "atarist" => "ST".into(),
+        "amiga" => "AMIGA".into(),
+        "c64" => "C64".into(),
+        "zxspectrum" => "ZX".into(),
+        "msx" => "MSX".into(),
+        "msx2" => "MSX2".into(),
+        "intellivision" => "INTV".into(),
+        "amstradcpc" => "CPC".into(),
+        "cps1" => "CPS1".into(),
+        "cps2" => "CPS2".into(),
+        "cps3" => "CPS3".into(),
         "arcade" | "mame" | "fbneo" => "ARC".into(),
         "ports" => "PORT".into(),
         "pico-8" | "pico" => "PICO-8".into(),
+        "tic-80" => "TIC-80".into(),
+        "wasm4" => "WASM4".into(),
+        "scummvm" => "SCUMM".into(),
+        "easyrpg" => "RPG".into(),
+        "cavestory" => "CAVE".into(),
+        "dos" | "pc" => "DOS".into(),
         "neogeo" => "NEO".into(),
         "ngpc" | "ngp" => "NGP".into(),
         "wonderswan" | "wonderswancolor" | "ws" => "WS".into(),
@@ -904,9 +967,39 @@ fn game_platform_systems(game: &Game) -> HashSet<String> {
             set.insert("dreamcast".into());
         } else if p.contains("saturn") {
             set.insert("saturn".into());
+        } else if p.contains("supergrafx") {
+            set.insert("sgfx".into());
+            set.insert("supergrafx".into());
         } else if p.contains("turbografx") || p.contains("pc engine") {
             set.insert("pcengine".into());
             set.insert("pce".into());
+            set.insert("pcenginecd".into());
+            set.insert("pcecd".into());
+        } else if p.contains("virtual boy") {
+            set.insert("virtualboy".into());
+            set.insert("vb".into());
+        } else if p.contains("atari 2600") {
+            set.insert("atari2600".into());
+        } else if p.contains("atari lynx") {
+            set.insert("atarilynx".into());
+            set.insert("lynx".into());
+        } else if p.contains("atari st") {
+            set.insert("atarist".into());
+        } else if p == "amiga" || p.starts_with("amiga ") {
+            set.insert("amiga".into());
+        } else if p.contains("commodore c64") || p == "c64" {
+            set.insert("c64".into());
+        } else if p.contains("zx spectrum") {
+            set.insert("zxspectrum".into());
+        } else if p == "msx2" {
+            set.insert("msx2".into());
+        } else if p == "msx" {
+            set.insert("msx".into());
+            set.insert("msx2".into());
+        } else if p.contains("intellivision") {
+            set.insert("intellivision".into());
+        } else if p.contains("amstrad cpc") {
+            set.insert("amstradcpc".into());
         } else if p.contains("neo geo pocket color") {
             set.insert("ngpc".into());
         } else if p.contains("neo geo pocket") {
@@ -921,15 +1014,24 @@ fn game_platform_systems(game: &Game) -> HashSet<String> {
             set.insert("fbneo".into());
             set.insert("mame".into());
             set.insert("neogeo".into());
+            set.insert("cps1".into());
+            set.insert("cps2".into());
+            set.insert("cps3".into());
         } else if p.contains("pico-8") {
             set.insert("pico-8".into());
             set.insert("pico".into());
+        } else if p == "dos" {
+            set.insert("dos".into());
+            set.insert("pc".into());
+            set.insert("scummvm".into());
         } else if p.contains("pc")
             || p.contains("linux")
             || p.contains("portmaster")
             || p.contains("switch")
         {
             set.insert("ports".into());
+            set.insert("pc".into());
+            set.insert("scummvm".into());
         }
     }
     set
@@ -949,7 +1051,13 @@ fn clean_display_name(raw: &str) -> String {
             _ => {}
         }
     }
-    let trimmed = out.trim().replace('_', " ");
+    let mut trimmed = out.trim().replace('_', " ");
+    // Convert scene-style dot-separated names (e.g. "Bishi.Bashi.Special.1") when no spaces exist
+    if !trimmed.contains(' ') && trimmed.matches('.').count() >= 2 {
+        trimmed = trimmed.replace('.', " ");
+    }
+    // Strip trailing version tags outside parens (e.g. "Bangai-O v1.001", "Game v1.2")
+    let trimmed = strip_trailing_version_tag(&trimmed);
     if let Some(prefix) = trimmed.strip_suffix(", The") {
         return format!("The {}", prefix.trim());
     }
@@ -957,6 +1065,23 @@ fn clean_display_name(raw: &str) -> String {
         return format!("A {}", prefix.trim());
     }
     trimmed
+}
+
+fn strip_trailing_version_tag(s: &str) -> String {
+    let mut parts: Vec<&str> = s.split_whitespace().collect();
+    while let Some(&last) = parts.last() {
+        let low = last.to_ascii_lowercase();
+        let is_ver = low.starts_with('v')
+            && low.len() >= 2
+            && low[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+            && low[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
+        if is_ver && parts.len() > 1 {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    parts.join(" ")
 }
 
 pub fn normalize_title(raw: &str) -> String {
@@ -1014,21 +1139,7 @@ fn score_title_match(q_norm: &str, q_toks: &[String], r_norm: &str, r_toks: &[St
     if q_norm == r_norm {
         return 100;
     }
-    // Check substring / prefix containment on meaningful titles
-    if q_norm.len() >= 5 && r_norm.len() >= 5 {
-        if r_norm.starts_with(q_norm) || q_norm.starts_with(r_norm) {
-            let ratio =
-                (q_norm.len().min(r_norm.len()) as f32) / (q_norm.len().max(r_norm.len()) as f32);
-            return (74.0 + ratio * 22.0) as i32;
-        }
-        if r_norm.contains(q_norm) || q_norm.contains(r_norm) {
-            let ratio =
-                (q_norm.len().min(r_norm.len()) as f32) / (q_norm.len().max(r_norm.len()) as f32);
-            return (64.0 + ratio * 24.0) as i32;
-        }
-    }
 
-    // Token Dice similarity with strict sequel-number guard (so "Advance Wars" doesn't falsely match "Advance Wars 2" at 95%)
     let q_set: HashSet<&str> = q_toks.iter().map(|s| s.as_str()).collect();
     let r_set: HashSet<&str> = r_toks.iter().map(|s| s.as_str()).collect();
     let shared = q_set.intersection(&r_set).count();
@@ -1036,7 +1147,8 @@ fn score_title_match(q_norm: &str, q_toks: &[String], r_norm: &str, r_toks: &[St
         return 0;
     }
 
-    // Penalize conflicting numbers (e.g. "2" vs "3" or "2" vs none)
+    // Sequel-number guard MUST run BEFORE prefix/substring matching so "Lumines" never
+    // falsely matches "Lumines II" and "Advance Wars" never matches "Advance Wars 2"!
     let q_nums: HashSet<&str> = q_set
         .iter()
         .copied()
@@ -1047,11 +1159,28 @@ fn score_title_match(q_norm: &str, q_toks: &[String], r_norm: &str, r_toks: &[St
         .copied()
         .filter(|t| t.chars().all(|c| c.is_ascii_digit()))
         .collect();
+    let num_mismatch = q_nums != r_nums;
+
+    // Check high-ratio prefix/substring containment only when numbers match and the
+    // shorter string covers most of the longer title (so "Advance Wars" doesn't match
+    // "Advance Wars Days of Ruin" at 85%).
+    if !num_mismatch && q_norm.len() >= 5 && r_norm.len() >= 5 {
+        let ratio =
+            (q_norm.len().min(r_norm.len()) as f32) / (q_norm.len().max(r_norm.len()) as f32);
+        if ratio >= 0.72 {
+            if r_norm.starts_with(q_norm) || q_norm.starts_with(r_norm) {
+                return (74.0 + ratio * 22.0) as i32;
+            }
+            if r_norm.contains(q_norm) || q_norm.contains(r_norm) {
+                return (64.0 + ratio * 24.0) as i32;
+            }
+        }
+    }
 
     let dice = (2.0 * shared as f32) / ((q_set.len() + r_set.len()) as f32);
     let mut score = (dice * 92.0) as i32;
-    if q_nums != r_nums {
-        score -= 18;
+    if num_mismatch {
+        score -= 24;
     }
     score.max(0)
 }
@@ -1072,6 +1201,22 @@ mod tests {
         );
         assert_eq!(normalize_title("Final Fantasy VI"), "final fantasy 6");
         assert_eq!(normalize_title("Pokémon Emerald"), "pokemon emerald");
+        assert_eq!(normalize_title("Bangai-O v1.001"), "bangai o");
+        assert_eq!(
+            normalize_title("Bishi.Bashi.Special.1"),
+            "bishi bashi special 1"
+        );
+    }
+
+    #[test]
+    fn prevents_sequel_and_subtitle_false_matches() {
+        let lum_q = normalize_title("Lumines");
+        let lum2 = normalize_title("Lumines II (USA)");
+        assert!(score_title_match(&lum_q, &tokenize(&lum_q), &lum2, &tokenize(&lum2)) < 58);
+
+        let aw = normalize_title("Advance Wars");
+        let aw_dor = normalize_title("Advance Wars - Days of Ruin (USA)");
+        assert!(score_title_match(&aw, &tokenize(&aw), &aw_dor, &tokenize(&aw_dor)) < 64);
     }
 
     #[test]

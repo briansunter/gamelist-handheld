@@ -62,10 +62,13 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
 - **Privacy Policy**: <https://gamelist.thoughtbubble.dev/privacy.html>
 - **ROCKNIX**: <https://rocknix.org/>
 
-## Quick Install on ROCKNIX
+## Quick Start
 
-1. Download the latest `gamelist-handheld-rocknix-aarch64.zip` from **[Releases](https://github.com/briansunter/gamelist-handheld/releases/latest)** (or build it yourself — see [docs/BUILDING.md](docs/BUILDING.md)).
-2. Extract `GameList.sh` and the `gamelist/` folder into `/storage/roms/ports/` on your ROCKNIX SD card (via SMB, SFTP, or an SD card reader):
+Get up and running on your ROCKNIX handheld in 2 minutes:
+
+### 1. Install on ROCKNIX
+1. Download `gamelist-handheld-rocknix-aarch64.zip` from **[Releases](https://github.com/briansunter/gamelist-handheld/releases/latest)** (or build it yourself — see [docs/BUILDING.md](docs/BUILDING.md)).
+2. Extract `GameList.sh` and the `gamelist/` folder into `/storage/roms/ports/` on your ROCKNIX SD card (via SMB, SFTP, or SD card reader):
    ```text
    /storage/roms/ports/
    ├── GameList.sh
@@ -73,8 +76,10 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
        ├── gamelist-rocknix
        └── config.example.toml
    ```
-3. Create an API key in **[Game List](https://gamelist.thoughtbubble.dev) → Account → API Keys** (choose **`write`** scope to edit lists, ratings, progress, and reviews, or **`read`** for read-only browsing).
-4. Copy `gamelist/config.example.toml` to `gamelist/config.toml` and paste your key:
+
+### 2. Connect Your Game List Account
+1. Open **[Game List](https://gamelist.thoughtbubble.dev) → Account → API Keys** and create a key (**`write`** scope to edit lists, import ROMs, and rate games; **`read`** for browse-only).
+2. Copy `gamelist/config.example.toml` to `gamelist/config.toml` and paste your key:
    ```toml
    server_url = "https://gamelist.thoughtbubble.dev"
    api_key = "glk_your_api_key_here"
@@ -86,8 +91,18 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
    auto_check_updates = true
    auto_install_updates = false
    ```
-   *(You can also enter your Server URL and API key directly on the handheld in **Settings** using the on-screen keyboard.)*
-5. On your handheld, open **Start → Game Settings → Update Gamelists**, then launch **Ports → GameList**!
+   *(Or skip editing files — launch the app in Demo Mode and enter your API key in **Settings** with the built-in on-screen keyboard.)*
+3. On your handheld, open **Start → Game Settings → Update Gamelists**, then launch **Ports → GameList**.
+
+### 3. Discover & Auto-Import Games on Your Device
+1. Press **`SELECT`** from **Home** or **Lists** (or open **Settings → Discover Device Games**).
+2. Game List scans `/storage/roms/*`, deduplicates multi-region/multi-disc files, and verifies matches strictly by **title + platform**.
+3. Any duplicate titles or platform mismatches (like *Disney's Aladdin* SNES vs. Genesis) are flagged **`? REVIEW`** — press **`A`** to choose the exact release or skip it.
+4. Press **`START`** to bulk-import all checked games into any existing or new list (and leave **Auto-Import Future ROMs: ON** to automatically sync new SD card games on boot).
+
+### 4. Launch Games & Stay Updated
+- **Play directly:** Games with a local ROM show a `▶ GBA` / `▶ SNES` / `▶ PORT` badge — press **`START`** on Game Detail (or **`X` → Play**) to launch via ROCKNIX and return to Game List when you exit.
+- **In-app updates:** When a new GitHub Release ships, an **`Up vX.Y.Z`** pill appears in the top bar — open **Settings → App Update (GitHub)** and choose **Download & Restart** (SHA-256 verified; preserves `config.toml` and `cache/`).
 
 ## Controls (RG35XXSP / ROCKNIX)
 
