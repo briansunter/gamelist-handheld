@@ -9,6 +9,12 @@ A native, 60fps [ROCKNIX](https://rocknix.org/) client for **[Game List](https:/
 Browse your synced Game List collections with cover art, inspect **in-game IGDB screenshots & artwork fullscreen**, rate games `0–10`, manage **The Pad** (`Bookmarked`, `Queued`, `Playing`, `In Library`, `Played`, `Finished`), search the IGDB catalog with a built-in D-pad on-screen keyboard, **discover & auto-import all games on your SD card into any list** (with strict platform verification and duplicate-match review), and **find & launch matching ROMs and PortMaster ports directly from your handheld**.
 
 <p align="center">
+  <img src="docs/demo.gif" width="76%" alt="Game List Handheld walkthrough video showing Home, Cover Art Grid, Chrono Trigger IGDB screenshots, Launch Picker, On-Device ROM Discovery with Disney's Aladdin SNES vs Genesis review, and GitHub Releases update popup" />
+  <br />
+  <sub><strong>60fps walkthrough:</strong> <a href="docs/demo.mp4">Watch full 1280×960 60fps MP4 (<code>docs/demo.mp4</code>)</a></sub>
+</p>
+
+<p align="center">
   <img src="docs/screenshots/01-home.png" width="49%" alt="Home dashboard with Now Playing hero and 6-item Pad quick lists" />
   <img src="docs/screenshots/03-collection-grid.png" width="49%" alt="3-column cover art grid with real box art and playable ROM badges" />
 </p>

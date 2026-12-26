@@ -586,6 +586,11 @@ impl App {
         self.notify("Scanning /storage/roms...", false);
     }
 
+    pub fn set_rom_index(&mut self, index: RomIndex) {
+        self.rom_scan_rx = None;
+        self.rom_index = index;
+    }
+
     pub fn update_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         self.images.poll();

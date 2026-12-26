@@ -37,6 +37,7 @@ struct CliArgs {
     dry_run: bool,
     screenshot_demo: Option<PathBuf>,
     screenshot_live: Option<PathBuf>,
+    record_video: Option<PathBuf>,
     windowed: bool,
     scale: Option<u32>,
 }
@@ -53,6 +54,7 @@ fn parse_args() -> CliArgs {
         dry_run: false,
         screenshot_demo: None,
         screenshot_live: None,
+        record_video: None,
         windowed: false,
         scale: None,
     };
@@ -83,6 +85,11 @@ fn parse_args() -> CliArgs {
             "--screenshot-live" => {
                 if let Some(dir) = args.next() {
                     cli.screenshot_live = Some(PathBuf::from(dir));
+                }
+            }
+            "--record-video" => {
+                if let Some(path) = args.next() {
+                    cli.record_video = Some(PathBuf::from(path));
                 }
             }
             "--help" | "-h" => {
@@ -259,6 +266,10 @@ fn main() -> Result<()> {
         return render_live_showcase_screenshots(&out_dir);
     }
 
+    if let Some(out_mp4) = cli.record_video {
+        return record_live_showcase_video(&out_mp4);
+    }
+
     if let Some(out_dir) = cli.screenshot_demo {
         return render_demo_screenshots(&out_dir);
     }
@@ -270,6 +281,7 @@ fn main() -> Result<()> {
 fn render_demo_screenshots(out_dir: &PathBuf) -> Result<()> {
     std::fs::create_dir_all(out_dir)?;
     let mut app = App::new(true);
+    app.config_path = PathBuf::from("/tmp/gamelist_showcase_config.toml");
     app.config.large_text = true;
     // Populate realistic mock local ROMs so Play badges & Launch Picker are showcased!
     let mock_roms = vec![
@@ -323,7 +335,7 @@ fn render_demo_screenshots(out_dir: &PathBuf) -> Result<()> {
             "portmaster",
         ),
     ];
-    app.rom_index = RomIndex::from_roms(mock_roms, 4);
+    app.set_rom_index(RomIndex::from_roms(mock_roms, 4));
 
     let mut canvas = Canvas::new();
     app.toast = None;
@@ -540,7 +552,7 @@ fn render_live_showcase_screenshots(out_dir: &PathBuf) -> Result<()> {
         "Advance Wars",
         "Celeste",
         "Hollow Knight",
-        "Final Fantasy VI",
+        "Super Mario World",
     ];
 
     let mut real_games: Vec<Game> = Vec::new();
@@ -821,7 +833,7 @@ fn render_live_showcase_screenshots(out_dir: &PathBuf) -> Result<()> {
             "portmaster",
         ),
     ];
-    app.rom_index = RomIndex::from_roms(mock_roms, 4);
+    app.set_rom_index(RomIndex::from_roms(mock_roms, 4));
 
     // Pre-fetch ALL real IGDB covers and gameplay screenshots before rendering PNGs
     for g in &real_games {
@@ -991,6 +1003,499 @@ fn render_live_showcase_screenshots(out_dir: &PathBuf) -> Result<()> {
     }
 
     println!("Saved 13 real-art screenshots to {}", out_dir.display());
+    Ok(())
+}
+
+/// Records a silky-smooth 60fps 1280x960 H.264 walkthrough video using real IGDB games, covers,
+/// gameplay screenshots, and real interactive UI animations (piped directly into ffmpeg).
+fn record_live_showcase_video(out_mp4: &PathBuf) -> Result<()> {
+    use model::{
+        AccountInfo, Game, LibraryEntry, LibraryList, LibraryPayload, LibraryStore, SearchFilter,
+    };
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if let Some(parent) = out_mp4.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let (live_cfg, _) = config::AppConfig::load();
+    let client = api::ApiClient::new(live_cfg.normalized_server_url(), live_cfg.api_key.clone());
+
+    let titles = [
+        "Chrono Trigger",
+        "Super Metroid",
+        "The Legend of Zelda: The Minish Cap",
+        "Castlevania: Aria of Sorrow",
+        "Metroid Fusion",
+        "Advance Wars",
+        "Celeste",
+        "Hollow Knight",
+        "Super Mario World",
+    ];
+    let mut real_games: Vec<Game> = Vec::new();
+    for title in titles {
+        let res = client.search_games(&SearchFilter {
+            search: Some(title.into()),
+            limit: Some(5),
+            ..Default::default()
+        })?;
+        let chosen = res
+            .games
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(title) && g.cover_url.is_some())
+            .or_else(|| res.games.iter().find(|g| g.cover_url.is_some()))
+            .cloned();
+        if let Some(g) = chosen {
+            real_games.push(g);
+        }
+    }
+    if real_games.len() < 7 {
+        return Err(anyhow!(
+            "Need at least 7 real IGDB games to record showcase video"
+        ));
+    }
+
+    let mut app = App::new(true);
+    app.config_path = PathBuf::from("/tmp/gamelist_showcase_config.toml");
+    app.config.large_text = true;
+    app.config.grid_view = true;
+    app.config.api_key.clear();
+    app.config.server_url = "https://gamelist.thoughtbubble.dev".into();
+    app.config.auto_import_list_id = "list-rgsp".into();
+    app.conn = app::ConnectionState::Online;
+    app.toast = None;
+
+    let entry = |g: &Game,
+                 added: &str,
+                 started: Option<&str>,
+                 completed: Option<&str>,
+                 finished: bool,
+                 rating: Option<i32>,
+                 review: Option<&str>| LibraryEntry {
+        source: g.source.clone(),
+        game_id: g.id,
+        game: Some(g.clone()),
+        added_at: added.into(),
+        started_on: started.map(|s| s.into()),
+        completed_on: completed.map(|s| s.into()),
+        finished,
+        personal_rating: rating,
+        review_text: review.map(|s| s.into()),
+    };
+
+    let payload = LibraryPayload {
+        scope: Some("write".into()),
+        account: AccountInfo {
+            id: "rocknix-demo".into(),
+            email: Some("player@rocknix.local".into()),
+        },
+        lists: vec![
+            LibraryList {
+                id: "list-bookmarked".into(),
+                name: "Bookmarked".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![entry(&real_games[7], "2026-12-24T12:00:00Z", None, None, false, None, None)],
+            },
+            LibraryList {
+                id: "list-queued".into(),
+                name: "Backlog".into(),
+                pinned: true,
+                built_in: true,
+                entries: vec![entry(&real_games[5], "2026-12-23T12:00:00Z", None, None, false, None, None)],
+            },
+            LibraryList {
+                id: "list-playing".into(),
+                name: "Playing".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![entry(
+                    &real_games[2],
+                    "2026-12-25T10:00:00Z",
+                    Some("2026-12-20"),
+                    None,
+                    false,
+                    None,
+                    Some("Gorgeous pixel art and tight dungeon design on the RG35XXSP."),
+                )],
+            },
+            LibraryList {
+                id: "list-library".into(),
+                name: "In Library".into(),
+                pinned: false,
+                built_in: true,
+                entries: real_games
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        entry(
+                            g,
+                            &format!("2026-12-{:02}T12:00:00Z", 25 - i),
+                            None,
+                            None,
+                            false,
+                            if i == 0 { Some(10) } else { Some(9) },
+                            if i == 0 {
+                                Some("Timeless RPG perfection — plays like a dream at 4:3 on the RG35XXSP.")
+                            } else {
+                                None
+                            },
+                        )
+                    })
+                    .collect(),
+            },
+            LibraryList {
+                id: "list-played".into(),
+                name: "Played".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(
+                        &real_games[0],
+                        "2026-12-24T12:00:00Z",
+                        Some("2026-11-01"),
+                        Some("2026-11-18"),
+                        true,
+                        Some(10),
+                        Some("Timeless RPG perfection — plays like a dream at 4:3 on the RG35XXSP."),
+                    ),
+                    entry(&real_games[1], "2026-12-23T12:00:00Z", Some("2026-10-05"), Some("2026-10-12"), true, Some(10), None),
+                    entry(&real_games[3], "2026-12-22T12:00:00Z", Some("2026-09-02"), Some("2026-09-14"), true, Some(9), None),
+                ],
+            },
+            LibraryList {
+                id: "list-finished".into(),
+                name: "Finished".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(&real_games[0], "2026-11-18T12:00:00Z", Some("2026-11-01"), Some("2026-11-18"), true, None, None),
+                    entry(&real_games[1], "2026-10-12T12:00:00Z", Some("2026-10-05"), Some("2026-10-12"), true, None, None),
+                ],
+            },
+            LibraryList {
+                id: "list-rgsp".into(),
+                name: "RG35XXSP Gems".into(),
+                pinned: true,
+                built_in: false,
+                entries: vec![
+                    entry(&real_games[2], "2026-12-20T12:00:00Z", Some("2026-12-20"), None, false, None, None),
+                    entry(&real_games[3], "2026-12-19T12:00:00Z", None, None, true, None, None),
+                    entry(&real_games[4], "2026-12-18T12:00:00Z", None, None, true, None, None),
+                    entry(&real_games[5], "2026-12-17T12:00:00Z", None, None, false, None, None),
+                ],
+            },
+        ],
+    };
+    app.store = LibraryStore::from_payload(payload);
+    app.discover_results = real_games.clone();
+    app.discover_total = real_games.len();
+
+    let featured = real_games[0].clone();
+    let media = client.fetch_game_media(featured.id, &featured.source)?;
+    app.media_cache.insert(featured.key(), media.clone());
+
+    let aladdin_rom = mock_rom(
+        "/storage/roms/snes/Disney's Aladdin (USA).sfc",
+        "snes",
+        "SNES",
+        "retroarch",
+        "snes9x",
+    );
+    let mut aladdin_candidates: Vec<roms::CandidateMatch> = Vec::new();
+    if let Ok(sr) = client.search_games(&SearchFilter {
+        search: Some("Disney's Aladdin".into()),
+        limit: Some(8),
+        ..Default::default()
+    }) {
+        aladdin_candidates = roms::rank_candidates_for_rom(&aladdin_rom, &sr.games);
+        aladdin_candidates.truncate(4);
+    }
+
+    let mock_roms = vec![
+        mock_rom(
+            "/storage/roms/snes/Chrono Trigger (USA).sfc",
+            "snes",
+            "SNES",
+            "retroarch",
+            "snes9x",
+        ),
+        mock_rom(
+            "/storage/roms/nds/Chrono Trigger (USA) (En,Fr).nds",
+            "nds",
+            "NDS",
+            "retroarch",
+            "melonds",
+        ),
+        mock_rom(
+            "/storage/roms/snes/Super Metroid (Japan, USA).sfc",
+            "snes",
+            "SNES",
+            "retroarch",
+            "snes9x",
+        ),
+        mock_rom(
+            "/storage/roms/gba/The Legend of Zelda - The Minish Cap (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/gba/Castlevania - Aria of Sorrow (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/gba/Metroid Fusion (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/gba/Advance Wars (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/ports/Celeste.sh",
+            "ports",
+            "PORT",
+            "portmaster",
+            "portmaster",
+        ),
+        aladdin_rom.clone(),
+    ];
+    app.set_rom_index(RomIndex::from_roms(mock_roms, 4));
+
+    // Preload ALL covers & screenshots before recording so every frame renders crisp with zero blank placeholders
+    for g in &real_games {
+        if let Some(u) = app.cover_url_for(g) {
+            let _ = app.images.get(&u);
+        }
+    }
+    for c in &aladdin_candidates {
+        if let Some(u) = app.cover_url_for(&c.game) {
+            let _ = app.images.get(&u);
+        }
+    }
+    for m in media.iter().take(4) {
+        if let Some(u) = m.thumb_url() {
+            let _ = app.images.get_media(&u);
+        }
+        if let Some(u) = m.full_url() {
+            let _ = app.images.get_media(&u);
+        }
+    }
+    let dl = Instant::now() + Duration::from_secs(20);
+    while app.images.has_pending() && Instant::now() < dl {
+        app.images.poll();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    app.images.poll();
+
+    let mut ffmpeg = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "640x480",
+            "-r",
+            "60",
+            "-i",
+            "-",
+            "-vf",
+            "scale=1280:960:flags=lanczos",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "slow",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out_mp4)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| anyhow!("Failed to launch ffmpeg: {e}"))?;
+
+    let mut stdin = ffmpeg.stdin.take().expect("ffmpeg stdin");
+    let mut canvas = Canvas::new();
+    let mut frame_count = 0usize;
+
+    let mut render_frames = |app: &mut App, n: usize| -> Result<()> {
+        for _ in 0..n {
+            app.update_tick();
+            app.conn = app::ConnectionState::Online;
+            render::render_app(app, &mut canvas);
+            stdin.write_all(canvas.pixmap.data())?;
+            frame_count += 1;
+        }
+        Ok(())
+    };
+    let press = |app: &mut App, btn: Button| {
+        app.handle_event(InputEvent::Press(btn));
+    };
+
+    // Scene 1: Home Dashboard -> 6-item Pad -> open In Library
+    app.set_tab(Tab::Home);
+    app.home_row = 0;
+    app.home_col = 0;
+    app.home_scroll_y = 0.0;
+    app.home_target_scroll_y = 0.0;
+    render_frames(&mut app, 65)?;
+    press(&mut app, Button::Down); // Pad row 1
+    render_frames(&mut app, 22)?;
+    press(&mut app, Button::Right); // Queued
+    render_frames(&mut app, 18)?;
+    press(&mut app, Button::Right); // Playing
+    render_frames(&mut app, 22)?;
+    press(&mut app, Button::Down); // Pad row 2 (Finished)
+    render_frames(&mut app, 18)?;
+    press(&mut app, Button::Left); // Played
+    render_frames(&mut app, 16)?;
+    press(&mut app, Button::Left); // In Library
+    render_frames(&mut app, 28)?;
+    press(&mut app, Button::A); // Open In Library
+
+    // Scene 2: Cover Grid + Split List Toggle + Open Chrono Trigger
+    render_frames(&mut app, 45)?;
+    press(&mut app, Button::Right); // Super Metroid
+    render_frames(&mut app, 24)?;
+    press(&mut app, Button::Right); // Minish Cap
+    render_frames(&mut app, 24)?;
+    press(&mut app, Button::Y); // Split List View
+    render_frames(&mut app, 58)?;
+    press(&mut app, Button::Y); // Back to Cover Grid
+    render_frames(&mut app, 24)?;
+    press(&mut app, Button::Left);
+    render_frames(&mut app, 14)?;
+    press(&mut app, Button::Left); // Chrono Trigger
+    render_frames(&mut app, 28)?;
+    press(&mut app, Button::A); // Open Game Detail
+
+    // Scene 3: Game Detail + Real IGDB Screenshots Lightbox
+    render_frames(&mut app, 55)?;
+    press(&mut app, Button::Down); // Pad row 2 (In Library / Played / Finished)
+    render_frames(&mut app, 14)?;
+    press(&mut app, Button::Down); // Rating
+    render_frames(&mut app, 14)?;
+    press(&mut app, Button::Down); // Actions (Play SNES / Shots)
+    render_frames(&mut app, 18)?;
+    press(&mut app, Button::Down); // Screenshots strip
+    render_frames(&mut app, 32)?;
+    press(&mut app, Button::A); // Fullscreen IGDB Screenshots Lightbox
+    render_frames(&mut app, 68)?;
+    press(&mut app, Button::Right); // Screenshot 2
+    render_frames(&mut app, 65)?;
+    press(&mut app, Button::Right); // Screenshot 3
+    render_frames(&mut app, 65)?;
+    press(&mut app, Button::B); // Close lightbox
+    render_frames(&mut app, 18)?;
+
+    // Scene 4: Direct Local ROM Launch Picker
+    press(&mut app, Button::Start); // Open Launch Picker (SNES + NDS)
+    render_frames(&mut app, 48)?;
+    press(&mut app, Button::Down); // NDS
+    render_frames(&mut app, 38)?;
+    press(&mut app, Button::Up); // SNES
+    render_frames(&mut app, 32)?;
+    press(&mut app, Button::B); // Close Launch Picker
+    render_frames(&mut app, 16)?;
+
+    // Scene 5: On-Device ROM Discovery & Duplicate Platform Advice
+    press(&mut app, Button::B); // Back to ListDetail
+    press(&mut app, Button::B); // Back to Home
+    press(&mut app, Button::R1); // Lists tab
+    render_frames(&mut app, 38)?;
+    app.open_device_games();
+    app.stop_device_catalog_match();
+    if let Some(entry) = app
+        .device_entries
+        .iter_mut()
+        .find(|e| e.key == aladdin_rom.dedup_key())
+    {
+        entry.status = app::DeviceMatchStatus::NeedsReview {
+            reason: "2 similar SNES/Genesis matches".into(),
+            candidates: aladdin_candidates.clone(),
+        };
+        entry.checked = false;
+    }
+    render_frames(&mut app, 45)?;
+    let target_pos = app
+        .device_visible_indices()
+        .iter()
+        .position(|&i| app.device_entries[i].key == aladdin_rom.dedup_key())
+        .unwrap_or(4);
+    for _ in 0..target_pos {
+        press(&mut app, Button::Down);
+        render_frames(&mut app, 14)?;
+    }
+    render_frames(&mut app, 36)?;
+    press(&mut app, Button::A); // Open Duplicate/Platform Review Modal!
+    render_frames(&mut app, 54)?;
+    press(&mut app, Button::Down); // Highlight Genesis (! DIFF PLAT)
+    render_frames(&mut app, 40)?;
+    press(&mut app, Button::Up); // Back to Capcom SNES (✓ SNES)
+    render_frames(&mut app, 36)?;
+    press(&mut app, Button::A); // Confirm SNES match -> turns VERIFIED!
+    render_frames(&mut app, 75)?;
+
+    // Scene 6: Settings & Dismissible Update Available Popup
+    press(&mut app, Button::B); // Back to Lists
+    press(&mut app, Button::R1); // Discover
+    press(&mut app, Button::R1); // Settings
+    app.settings_selected = 3;
+    render_frames(&mut app, 48)?;
+    let fake_release = updater::ReleaseInfo {
+        tag: "v0.5.0".into(),
+        notes: "Includes platform-verified On-Device ROM Discovery & Auto-Import, duplicate platform review (SNES vs Genesis), IGDB screenshots gallery, and SHA-256 verified GitHub Releases updates.".into(),
+        asset_url: "https://github.com/briansunter/gamelist-handheld/releases".into(),
+        asset_name: updater::ROCKNIX_ASSET_NAME.into(),
+        asset_size: 3_135_242,
+        checksums_url: None,
+    };
+    app.update_state = app::UpdateState::Available(fake_release.clone());
+    app.modal = Some(Modal::UpdatePrompt {
+        release: fake_release,
+        selected: 0,
+    });
+    render_frames(&mut app, 65)?;
+    press(&mut app, Button::Right); // Later
+    render_frames(&mut app, 26)?;
+    press(&mut app, Button::Right); // Skip v0.5.0
+    render_frames(&mut app, 26)?;
+    press(&mut app, Button::Left); // Later
+    render_frames(&mut app, 20)?;
+    press(&mut app, Button::Left); // Download & Restart
+    render_frames(&mut app, 55)?;
+
+    drop(stdin);
+    let status = ffmpeg.wait()?;
+    if !status.success() {
+        return Err(anyhow!("ffmpeg exited with {status}"));
+    }
+    println!(
+        "Recorded {frame_count} frames ({:.1}s @ 60fps) to {}",
+        frame_count as f64 / 60.0,
+        out_mp4.display()
+    );
     Ok(())
 }
 
