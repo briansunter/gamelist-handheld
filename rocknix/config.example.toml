@@ -1,0 +1,16 @@
+# Game List for ROCKNIX (Anbernic RG35XXSP)
+# Copy this file to `config.toml` in the same folder as `gamelist-rocknix`.
+
+server_url = "https://gamelist.thoughtbubble.dev"
+api_key = ""
+
+# False (default) = Physical A confirms, B goes back on RG35XXSP ROCKNIX
+# True            = Swap A and B buttons
+swap_ab = false
+
+# Larger, high-contrast typography & 3-column grid tuned for 3.5" 640x480 screens
+large_text = true
+
+demo_mode = false
+grid_view = true
+window_scale = 2

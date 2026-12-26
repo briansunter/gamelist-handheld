@@ -1,0 +1,93 @@
+# Game List Handheld
+
+[![CI](https://github.com/briansunter/gamelist-handheld/actions/workflows/ci.yml/badge.svg)](https://github.com/briansunter/gamelist-handheld/actions/workflows/ci.yml)
+[![Release](https://github.com/briansunter/gamelist-handheld/actions/workflows/release.yml/badge.svg)](https://github.com/briansunter/gamelist-handheld/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-7c5cff.svg)](LICENSE)
+
+A native, 60fps [ROCKNIX](https://rocknix.org/) client for **[Game List](https://gamelist.thoughtbubble.dev)** built for 640×480 4:3 retro handhelds like the **Anbernic RG35XXSP** (Allwinner H700 `aarch64`) and other `aarch64` ROCKNIX devices.
+
+Browse your synced Game List collections with cover art, rate games `0–10`, manage **The Pad** (`Queued`, `In Library`, `Played`, `Finished`), search the IGDB catalog with a built-in D-pad on-screen keyboard, and **find & launch matching ROMs and PortMaster ports directly from your SD card**.
+
+<p align="center">
+  <img src="docs/screenshots/01-home.png" width="49%" alt="Home dashboard with Now Playing hero and Pad quick lists" />
+  <img src="docs/screenshots/03-collection-grid.png" width="49%" alt="3-column cover art grid with playable ROM badges" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/05-game-detail.png" width="49%" alt="Game Detail screen with Pad toggles, rating bar, and Play button" />
+  <img src="docs/screenshots/06-launch-picker.png" width="49%" alt="Local ROM launch picker modal" />
+</p>
+
+## Highlights
+
+- **Built for Small 4:3 Screens**: Crisp **Large Text** mode (on by default for 3.5" 640×480 panels) with a spacious 3-column cover grid, high-contrast typography, and an optional Compact 4-column mode.
+- **Zero Fragile Dependencies**: Single ~6 MB `aarch64` binary with pure-Rust 2D rendering (`tiny-skia`), embedded open-source fonts (`fontdue` + Recursive), pure-Rust JPEG/PNG/WebP cover decoding, and pure-Rust TLS (`rustls` + `webpki-roots`). Dynamically links **only** ROCKNIX's system `libSDL2-2.0.so.0` and `glibc`.
+- **Full Game List Sync**: Syncs all lists, memberships, ratings (`0–10`), start/finish dates, home pins, and personal reviews via the [Game List HTTP API](https://gamelist.thoughtbubble.dev/api-docs/index.html) (`Authorization: Bearer glk_...`).
+- **Offline-Ready Cache**: Caches your last synced library and cover art on your SD card (`gamelist/cache/`) so browsing stays instant without Wi-Fi.
+- **Direct ROM & Port Launching**: Parses ROCKNIX's `es_systems.cfg`, scans `/storage/roms/*` (including PortMaster `.sh` ports), marks playable games with `▶ GBA` / `▶ SNES` / `▶ PORT` badges, and hands off cleanly to `/usr/bin/runemu.sh` — returning right back to Game List when you exit the game.
+- **Built-in Demo Showcase**: Explore the full UI immediately before adding an API key.
+
+## Related Game List Links
+
+- **Game List Web App**: <https://gamelist.thoughtbubble.dev>
+- **Interactive REST API Docs**: <https://gamelist.thoughtbubble.dev/api-docs/index.html>
+- **OpenAPI 3.1 Specification**: <https://gamelist.thoughtbubble.dev/openapi.json>
+- **Privacy Policy**: <https://gamelist.thoughtbubble.dev/privacy.html>
+- **ROCKNIX**: <https://rocknix.org/>
+
+## Quick Install on ROCKNIX
+
+1. Download the latest `gamelist-handheld-rocknix-aarch64.zip` from **[Releases](https://github.com/briansunter/gamelist-handheld/releases/latest)** (or build it yourself — see [docs/BUILDING.md](docs/BUILDING.md)).
+2. Extract `GameList.sh` and the `gamelist/` folder into `/storage/roms/ports/` on your ROCKNIX SD card (via SMB, SFTP, or an SD card reader):
+   ```text
+   /storage/roms/ports/
+   ├── GameList.sh
+   └── gamelist/
+       ├── gamelist-rocknix
+       └── config.example.toml
+   ```
+3. Create an API key in **[Game List](https://gamelist.thoughtbubble.dev) → Account → API Keys** (choose **`write`** scope to edit lists, ratings, progress, and reviews, or **`read`** for read-only browsing).
+4. Copy `gamelist/config.example.toml` to `gamelist/config.toml` and paste your key:
+   ```toml
+   server_url = "https://gamelist.thoughtbubble.dev"
+   api_key = "glk_your_api_key_here"
+   swap_ab = false
+   large_text = true
+   demo_mode = false
+   grid_view = true
+   ```
+   *(You can also enter your Server URL and API key directly on the handheld in **Settings** using the on-screen keyboard.)*
+5. On your handheld, open **Start → Game Settings → Update Gamelists**, then launch **Ports → GameList**!
+
+## Controls (RG35XXSP / ROCKNIX)
+
+| Button | Action |
+|---|---|
+| **D-Pad / Left Stick** | Navigate (with smooth console auto-repeat) |
+| **A** | Confirm / Open / Toggle / Launch |
+| **B** | Back / Cancel / Clear filter |
+| **X** | Quick Manage game / Manage list / Backspace in OSK |
+| **Y** | Search catalog / Toggle Grid ↔ Split View / New list / Space in OSK |
+| **L1 / R1** | Switch tabs (`Home`, `Lists`, `Discover`, `Settings`) / Fast page-jump in lists / OSK case |
+| **L2 / R2** | Cycle sort order / Switch Discover preset |
+| **START** | Sync library / Launch ROM picker (on Game Detail) / Submit in OSK |
+| **SELECT** | Filter inside list / Clear search |
+| **SELECT + START** (or **MENU**) | Quit cleanly back to EmulationStation |
+
+Need A and B swapped for a different handheld? Toggle **Settings → Swap A / B Buttons** (or set `swap_ab = true` in `config.toml`).
+
+## How Local ROM Launching Works
+
+1. On startup, Game List reads ROCKNIX's `/usr/config/emulationstation/es_systems.cfg` (plus `/storage/.config/emulationstation/es_systems.cfg` overrides) in a background thread and indexes ROMs and PortMaster `.sh` launchers under `/storage/roms/`.
+2. Titles are normalized (stripping region tags like `(USA)`, `(Rev 1)`, `[!]`, articles, punctuation, and Roman numerals) and scored with platform bonuses so games like *Advance Wars* or *Slay the Spire* automatically light up with `▶ GBA` / `▶ PORT`.
+3. Selecting **Play** opens the **Launch Picker** (including a manual **Search All Local ROMs on SD Card…** option for custom filenames or ROM hacks).
+4. Launching writes `/tmp/gamelist_launch.sh` and cleanly closes SDL2 so [rocknix/GameList.sh](rocknix/GameList.sh) invokes `/usr/bin/runemu.sh` (honoring all your ROCKNIX cores, shaders, bezels, and saves) or the PortMaster script — then restarts Game List when you exit the game.
+
+## Building & Contributing
+
+- **Build from source, cross-compile for ROCKNIX, deploy via SSH, and preview on macOS/Linux**: see **[docs/BUILDING.md](docs/BUILDING.md)**.
+- **Contributing guidelines**: see **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+
+## License
+
+- Application source code: [MIT License](LICENSE).
+- Bundled UI fonts: [Recursive](https://github.com/arrowtype/recursive) under the SIL Open Font License 1.1 ([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).

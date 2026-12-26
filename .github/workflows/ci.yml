@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Format, Clippy & Test (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install SDL2 dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsdl2-dev pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Smoke-test headless screenshot renderer
+        run: |
+          GAMELIST_CONFIG=/dev/null GAMELIST_CACHE_DIR=/tmp/ci-cache \
+            cargo run --locked -- --screenshot-demo /tmp/ci-shots
+          test -f /tmp/ci-shots/01-home.png
+          test -f /tmp/ci-shots/05-game-detail.png
+          test -f /tmp/ci-shots/06-launch-picker.png
+
+  build-rocknix-arm64:
+    name: Build ROCKNIX aarch64 Bundle
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build aarch64 binary via Dockerfile.rocknix
+        run: |
+          docker build --platform linux/arm64 -f Dockerfile.rocknix -t gamelist-rocknix-builder:arm64 .
+          mkdir -p dist/rocknix/gamelist
+          CID="$(docker create --platform linux/arm64 gamelist-rocknix-builder:arm64)"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          docker cp "$CID:/src/target/release/gamelist-rocknix" dist/rocknix/gamelist/gamelist-rocknix
+          chmod +x dist/rocknix/gamelist/gamelist-rocknix
+          cp rocknix/GameList.sh dist/rocknix/GameList.sh
+          chmod +x dist/rocknix/GameList.sh
+          cp rocknix/config.example.toml dist/rocknix/gamelist/config.example.toml
+          cp README.md LICENSE dist/rocknix/gamelist/
+
+      - name: Verify ELF architecture and minimal shared libraries
+        run: |
+          file dist/rocknix/gamelist/gamelist-rocknix | grep -q "ARM aarch64"
+          NEEDED="$(readelf -d dist/rocknix/gamelist/gamelist-rocknix | awk '/NEEDED/ {print $5}')"
+          echo "Shared libraries:"
+          echo "$NEEDED"
+          echo "$NEEDED" | grep -q "libSDL2-2.0.so.0"
+          ! echo "$NEEDED" | grep -qE "libssl|libcrypto|SDL2_ttf|SDL2_image"
+
+      - name: Package zip artifact
+        run: |
+          (cd dist/rocknix && zip -r ../../gamelist-handheld-rocknix-aarch64.zip GameList.sh gamelist/)
+          sha256sum gamelist-handheld-rocknix-aarch64.zip
+
+      - name: Upload ROCKNIX bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gamelist-handheld-rocknix-aarch64
+          path: gamelist-handheld-rocknix-aarch64.zip
+          retention-days: 14

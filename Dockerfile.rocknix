@@ -1,0 +1,21 @@
+# Builds a portable aarch64 Linux release binary for ROCKNIX (Anbernic RG35XXSP / H700).
+# Uses Debian Bookworm (glibc 2.36) so the binary runs cleanly on ROCKNIX (glibc 2.38+).
+# Only dynamically links system libSDL2-2.0.so.0 + standard libc/libm/libpthread.
+FROM rust:bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libsdl2-dev \
+    pkg-config \
+    file \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock* build.rs ./
+COPY assets ./assets
+COPY src ./src
+
+RUN cargo build --release --locked
+
+# Verify binary architecture and minimal shared library footprint
+RUN file /src/target/release/gamelist-rocknix \
+    && ldd /src/target/release/gamelist-rocknix

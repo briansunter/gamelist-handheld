@@ -1,0 +1,31 @@
+[package]
+name = "gamelist-rocknix"
+version = "0.1.0"
+edition = "2021"
+description = "Native ROCKNIX retro handheld client for Game List (Anbernic RG35XXSP & aarch64 handhelds)"
+license = "MIT"
+homepage = "https://gamelist.thoughtbubble.dev"
+repository = "https://github.com/briansunter/gamelist-handheld"
+keywords = ["rocknix", "retro-handheld", "rg35xxsp", "sdl2", "gamelist"]
+categories = ["games", "gui"]
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "5"
+fontdue = "0.9"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+sdl2 = { version = "0.37", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiny-skia = "0.11"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls", "gzip"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
