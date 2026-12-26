@@ -30,6 +30,8 @@ struct CliArgs {
     demo: bool,
     check_sync: bool,
     check_roms: bool,
+    import_device: Option<String>,
+    dry_run: bool,
     screenshot_demo: Option<PathBuf>,
     screenshot_live: Option<PathBuf>,
     windowed: bool,
@@ -42,6 +44,8 @@ fn parse_args() -> CliArgs {
         demo: false,
         check_sync: false,
         check_roms: false,
+        import_device: None,
+        dry_run: false,
         screenshot_demo: None,
         screenshot_live: None,
         windowed: false,
@@ -52,6 +56,12 @@ fn parse_args() -> CliArgs {
             "--demo" => cli.demo = true,
             "--check-sync" => cli.check_sync = true,
             "--check-roms" => cli.check_roms = true,
+            "--dry-run" => cli.dry_run = true,
+            "--import-device" => {
+                if let Some(name) = args.next() {
+                    cli.import_device = Some(name);
+                }
+            }
             "--windowed" => cli.windowed = true,
             "--scale" => {
                 if let Some(s) = args.next() {
@@ -73,12 +83,14 @@ fn parse_args() -> CliArgs {
                     "gamelist-rocknix — Native ROCKNIX handheld client for Game List (640x480)\n\
                      \n\
                      OPTIONS:\n\
-                       --demo                     Start with built-in retro showcase library\n\
-                       --check-sync               Verify API sync and list summary\n\
-                       --check-roms               Scan local ROMs & check library matches\n\
-                       --windowed                 Force windowed mode (default on macOS)\n\
-                       --scale <1|2|3>            Window scale factor on desktop\n\
-                       --screenshot-demo <dir>    Render PNG previews of all screens headlessly\n"
+                       --demo                       Start with built-in retro showcase library\n\
+                       --check-sync                 Verify API sync and list summary\n\
+                       --check-roms                 Scan local ROMs & check library matches\n\
+                       --import-device <list>       Discover ROMs & import verified matches to <list>\n\
+                       --dry-run                    Preview --import-device without modifying server\n\
+                       --windowed                   Force windowed mode (default on macOS)\n\
+                       --scale <1|2|3>              Window scale factor on desktop\n\
+                       --screenshot-demo <dir>      Render PNG previews of all screens headlessly\n"
                 );
                 std::process::exit(0);
             }
@@ -153,6 +165,10 @@ fn main() -> Result<()> {
             }
         }
         return Ok(());
+    }
+
+    if let Some(list_name) = cli.import_device {
+        return run_cli_import_device(&list_name, cli.dry_run);
     }
 
     if let Some(out_dir) = cli.screenshot_live {
@@ -301,9 +317,122 @@ fn render_demo_screenshots(out_dir: &PathBuf) -> Result<()> {
     canvas.save_png(&out_dir.join("11-osk.png"))?;
     app.modal = None;
 
+    // 12. On-Device ROM Discovery (with platform-verified matches + 1 duplicate review)
+    app.open_device_games();
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("12-device-discovery.png"))?;
+
     println!(
-        "Saved 11 Large-Text & Launcher screenshots to {}",
+        "Saved 12 Large-Text, Launcher & Device Discovery screenshots to {}",
         out_dir.display()
+    );
+    Ok(())
+}
+
+fn run_cli_import_device(list_name: &str, dry_run: bool) -> Result<()> {
+    let (cfg, path) = config::AppConfig::load();
+    println!(
+        "Config: {} ({})",
+        path.display(),
+        cfg.normalized_server_url()
+    );
+    let client = api::ApiClient::new(cfg.normalized_server_url(), cfg.api_key.clone());
+    let index = roms::scan_rocknix_roms();
+    let unique = index.unique_roms();
+    println!(
+        "Scanned {} unique ROMs ({} files across {} systems)",
+        unique.len(),
+        index.roms.len(),
+        index.systems_scanned
+    );
+
+    let payload = client.fetch_library()?;
+    let store = model::LibraryStore::from_payload(payload);
+    let lib_games: Vec<&model::Game> = store.games_by_key.values().collect();
+    let lib_matches = roms::match_roms_against_library(&unique, &lib_games);
+    let cache_dir = cfg.resolve_cache_dir();
+    let cached = api::load_device_matches(&cache_dir);
+
+    let mut confident: Vec<model::Game> = Vec::new();
+    let mut seen_keys: HashSet<model::GameKey> = HashSet::new();
+    let mut needs_review: Vec<(String, String)> = Vec::new();
+
+    for rom in &unique {
+        let key = rom.dedup_key();
+        if let Some(g) = cached.get(&key) {
+            if seen_keys.insert(g.key()) {
+                confident.push(g.clone());
+            }
+        } else if let Some(assessment) = lib_matches.get(&key) {
+            match assessment {
+                roms::MatchAssessment::Confident(c) => {
+                    if seen_keys.insert(c.game.key()) {
+                        confident.push(c.game.clone());
+                    }
+                }
+                roms::MatchAssessment::NeedsReview { reason, .. } => {
+                    needs_review.push((
+                        format!("[{}] {}", rom.system_label, rom.display_name),
+                        reason.clone(),
+                    ));
+                }
+                roms::MatchAssessment::None => {}
+            }
+        }
+    }
+
+    println!(
+        "Platform-verified matches: {}  |  Skipped for user review (duplicates/platform): {}",
+        confident.len(),
+        needs_review.len()
+    );
+    for (label, reason) in needs_review.iter().take(12) {
+        println!("  [REVIEW] {label} — {reason}");
+    }
+    if dry_run {
+        println!("Dry run complete — no changes sent.");
+        return Ok(());
+    }
+
+    let list_id = if let Some(existing) = store.payload.lists.iter().find(|l| {
+        l.display_name().eq_ignore_ascii_case(list_name) || l.name.eq_ignore_ascii_case(list_name)
+    }) {
+        existing.id.clone()
+    } else {
+        println!("Creating list \"{list_name}\"...");
+        client.create_list(list_name)?
+    };
+
+    let to_add: Vec<i64> = confident
+        .iter()
+        .filter(|g| {
+            g.source == "igdb"
+                && g.id > 0
+                && !store.personal_for(&g.key()).list_ids.contains(&list_id)
+        })
+        .map(|g| g.id)
+        .collect();
+    if to_add.is_empty() {
+        println!("All verified device games are already in \"{list_name}\".");
+        return Ok(());
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut added = 0usize;
+    let mut already = 0usize;
+    let mut failed = 0usize;
+    for (idx, chunk) in to_add.chunks(100).enumerate() {
+        let key = format!("rocknix-cli-{stamp}-{idx}");
+        let (a, p, f) = client.bulk_import_chunk(&key, &list_id, chunk)?;
+        added += a;
+        already += p;
+        failed += f;
+    }
+    println!(
+        "Imported into \"{list_name}\": {added} added, {already} already present, {failed} failed."
     );
     Ok(())
 }
@@ -708,7 +837,76 @@ fn render_live_showcase_screenshots(out_dir: &PathBuf) -> Result<()> {
     canvas.save_png(&out_dir.join("11-osk.png"))?;
     app.modal = None;
 
-    println!("Saved 11 real-art screenshots to {}", out_dir.display());
+    // 12. On-Device ROM Discovery with real games + a real duplicate-platform review item (Disney's Aladdin SNES vs Genesis!)
+    let mut aladdin_candidates: Vec<roms::CandidateMatch> = Vec::new();
+    let aladdin_rom = mock_rom(
+        "/storage/roms/snes/Disney's Aladdin (USA).sfc",
+        "snes",
+        "SNES",
+        "retroarch",
+        "snes9x",
+    );
+    if let Ok(sr) = client.search_games(&SearchFilter {
+        search: Some("Disney's Aladdin".into()),
+        limit: Some(8),
+        ..Default::default()
+    }) {
+        aladdin_candidates = roms::rank_candidates_for_rom(&aladdin_rom, &sr.games);
+        aladdin_candidates.truncate(4);
+        for c in &aladdin_candidates {
+            if let Some(u) = app.cover_url_for(&c.game) {
+                let _ = app.images.get(&u);
+            }
+        }
+        let dl = Instant::now() + Duration::from_secs(8);
+        while app.images.has_pending() && Instant::now() < dl {
+            app.images.poll();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        app.images.poll();
+    }
+    let mut all_roms = app.rom_index.roms.clone();
+    all_roms.push(aladdin_rom.clone());
+    app.rom_index = RomIndex::from_roms(all_roms, 4);
+    app.config.auto_import_list_id = "list-rgsp".into();
+    app.open_device_games();
+    app.stop_device_catalog_match();
+    if let Some(entry) = app
+        .device_entries
+        .iter_mut()
+        .find(|e| e.key == aladdin_rom.dedup_key())
+    {
+        entry.status = app::DeviceMatchStatus::NeedsReview {
+            reason: "2 similar SNES/Genesis matches".into(),
+            candidates: aladdin_candidates.clone(),
+        };
+        entry.checked = false;
+    }
+    app.device_selected = app
+        .device_visible_indices()
+        .iter()
+        .position(|&i| app.device_entries[i].key == aladdin_rom.dedup_key())
+        .unwrap_or(1);
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("12-device-discovery.png"))?;
+
+    // 13. Duplicate / Platform Advice Picker Modal
+    if !aladdin_candidates.is_empty() {
+        app.modal = Some(Modal::RomMatchPicker {
+            rom_key: aladdin_rom.dedup_key(),
+            rom: aladdin_rom,
+            reason: "Multiple Disney's Aladdin releases found — verify SNES platform".into(),
+            candidates: aladdin_candidates,
+            loading: false,
+            selected: 0,
+            custom_query: None,
+        });
+        render::render_app(&mut app, &mut canvas);
+        canvas.save_png(&out_dir.join("13-duplicate-review.png"))?;
+        app.modal = None;
+    }
+
+    println!("Saved 13 real-art screenshots to {}", out_dir.display());
     Ok(())
 }
 

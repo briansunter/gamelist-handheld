@@ -6,7 +6,7 @@
 
 A native, 60fps [ROCKNIX](https://rocknix.org/) client for **[Game List](https://gamelist.thoughtbubble.dev)** built for 640×480 4:3 retro handhelds like the **Anbernic RG35XXSP** (Allwinner H700 `aarch64`) and other `aarch64` ROCKNIX devices.
 
-Browse your synced Game List collections with cover art, inspect **in-game IGDB screenshots & artwork fullscreen**, rate games `0–10`, manage **The Pad** (`Bookmarked`, `Queued`, `Playing`, `In Library`, `Played`, `Finished`), search the IGDB catalog with a built-in D-pad on-screen keyboard, and **find & launch matching ROMs and PortMaster ports directly from your SD card**.
+Browse your synced Game List collections with cover art, inspect **in-game IGDB screenshots & artwork fullscreen**, rate games `0–10`, manage **The Pad** (`Bookmarked`, `Queued`, `Playing`, `In Library`, `Played`, `Finished`), search the IGDB catalog with a built-in D-pad on-screen keyboard, **discover & auto-import all games on your SD card into any list** (with strict platform verification and duplicate-match review), and **find & launch matching ROMs and PortMaster ports directly from your handheld**.
 
 <p align="center">
   <img src="docs/screenshots/01-home.png" width="49%" alt="Home dashboard with Now Playing hero and 6-item Pad quick lists" />
@@ -15,6 +15,10 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
 <p align="center">
   <img src="docs/screenshots/05-game-detail.png" width="49%" alt="Game Detail screen with 6-item Pad, rating bar, Play button, and IGDB screenshots strip" />
   <img src="docs/screenshots/06-game-screenshots.png" width="49%" alt="Fullscreen IGDB game screenshot viewer" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/12-device-discovery.png" width="49%" alt="On-Device ROM discovery with platform-verified matches, Auto-Import badge, and duplicate review alerts" />
+  <img src="docs/screenshots/13-duplicate-review.png" width="49%" alt="Duplicate & platform-mismatch review modal asking the user to pick the exact SNES vs Genesis release" />
 </p>
 
 <details>
@@ -45,6 +49,7 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
 - **In-Game Screenshots & Artwork Gallery**: Fetches IGDB screenshots and artwork from `/api/games/{id}/media`, renders a live 3-thumbnail preview strip on Game Detail, and opens a fullscreen 640×480 lightbox (`A` or `R1`) with instant `L/R` flipping and on-disk caching.
 - **Full Game List Sync**: Syncs the complete 6-item Pad (`Bookmarked`, `Queued`, `Playing`, `In Library`, `Played`, `Finished`), custom collections, ratings (`0–10`), start/finish dates, home pins, and personal reviews via the [Game List HTTP API](https://gamelist.thoughtbubble.dev/api-docs/index.html) (`Authorization: Bearer glk_...`).
 - **Offline-Ready Cache**: Caches your last synced library and cover art on your SD card (`gamelist/cache/`) so browsing stays instant without Wi-Fi.
+- **On-Device Game Discovery & Auto-Import**: Press **SELECT** from Home or Lists (or open **Settings → Discover Device Games**) to scan every system under `/storage/roms/*`, deduplicate multi-region/multi-disc files, verify matches strictly by **title AND console platform**, and bulk-import verified games into any existing or new list via `POST /api/imports`. Enable **Auto-Import Device** to automatically import newly added SD card ROMs on boot/rescan, while **duplicate titles and platform mismatches** (like *Disney's Aladdin* SNES vs. Genesis) are never guessed — they are flagged `? REVIEW` so you can pick the exact release or skip them.
 - **Direct ROM & Port Launching**: Parses ROCKNIX's `es_systems.cfg`, scans `/storage/roms/*` (including PortMaster `.sh` ports), marks playable games with `▶ GBA` / `▶ SNES` / `▶ PORT` badges, and hands off cleanly to `/usr/bin/runemu.sh` — returning right back to Game List when you exit the game.
 - **Built-in Demo Showcase**: Explore the full UI immediately before adding an API key.
 
@@ -76,6 +81,7 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
    large_text = true
    demo_mode = false
    grid_view = true
+   auto_import_list_id = ""
    ```
    *(You can also enter your Server URL and API key directly on the handheld in **Settings** using the on-screen keyboard.)*
 5. On your handheld, open **Start → Game Settings → Update Gamelists**, then launch **Ports → GameList**!
@@ -91,8 +97,8 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
 | **Y** | Search catalog / Toggle Grid ↔ Split View / New list / Space in OSK |
 | **L1 / R1** | Switch tabs (`Home`, `Lists`, `Discover`, `Settings`) / Fast page-jump in lists / OSK case |
 | **L2 / R2** | Cycle sort order / Switch Discover preset |
-| **START** | Sync library / Launch ROM picker (on Game Detail) / Submit in OSK |
-| **SELECT** | Filter inside list / Clear search |
+| **START** | Sync library / Launch ROM picker (on Game Detail) / Import checked ROMs (on Device screen) / Submit in OSK |
+| **SELECT** | Open On-Device ROM Discovery (Home/Lists) / Filter inside list or Device screen / Clear search |
 | **SELECT + START** (or **MENU**) | Quit cleanly back to EmulationStation |
 
 Need A and B swapped for a different handheld? Toggle **Settings → Swap A / B Buttons** (or set `swap_ab = true` in `config.toml`).

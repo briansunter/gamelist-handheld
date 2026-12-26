@@ -51,6 +51,7 @@ jobs:
           test -f /tmp/ci-shots/05-game-detail.png
           test -f /tmp/ci-shots/06-game-screenshots.png
           test -f /tmp/ci-shots/07-launch-picker.png
+          test -f /tmp/ci-shots/12-device-discovery.png
 
   build-rocknix-arm64:
     name: Build ROCKNIX aarch64 Bundle

@@ -2,13 +2,20 @@ use crate::model::{
     today_iso, Game, GameKey, GameMediaItem, LibraryPayload, ProgressResponse, SearchFilter,
     SearchResult, StatusPayload,
 };
+use crate::roms::{
+    assess_rom_candidates, evaluate_rom_candidate, igdb_platforms_for_system,
+    rank_candidates_for_rom, CandidateMatch, LocalRom, MatchAssessment,
+};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -167,6 +174,160 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Bulk-adds up to 100 IGDB games via `POST /api/imports`.
+    /// Returns `(added, already_present, failed)`.
+    pub fn bulk_import_chunk(
+        &self,
+        idempotency_key: &str,
+        list_id: &str,
+        game_ids: &[i64],
+    ) -> Result<(usize, usize, usize)> {
+        let items: Vec<Value> = game_ids
+            .iter()
+            .map(|gid| json!({ "list_id": list_id, "game_id": gid }))
+            .collect();
+        let resp = self
+            .apply_headers(self.agent.post(&self.url("/api/imports")))
+            .send_json(json!({
+                "idempotency_key": idempotency_key,
+                "items": items
+            }))
+            .map_err(Self::decode_error)?;
+        let val: Value = resp.into_json().context("parsing /api/imports receipt")?;
+        let committed = val
+            .get("committed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !committed {
+            return Err(anyhow!("Import batch did not commit; retryable error"));
+        }
+        let mut added = 0usize;
+        let mut already = 0usize;
+        let mut failed = 0usize;
+        if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+            for item in arr {
+                match item.get("status").and_then(|s| s.as_str()) {
+                    Some("added") => added += 1,
+                    Some("already_present") => already += 1,
+                    _ => failed += 1,
+                }
+            }
+        }
+        Ok((added, already, failed))
+    }
+
+    /// Searches the Game List catalog for a discovered local ROM, prioritizing its exact IGDB
+    /// platform and falling back to an unfiltered search only if needed (still flagging platform
+    /// mismatches or duplicate matches for user review).
+    pub fn match_rom_in_catalog(
+        &self,
+        rom: &LocalRom,
+        custom_query: Option<&str>,
+    ) -> Result<MatchAssessment> {
+        let candidates = self.search_rom_candidates(rom, custom_query)?;
+        if custom_query.is_some() {
+            if candidates.is_empty() {
+                return Ok(MatchAssessment::None);
+            }
+            return Ok(MatchAssessment::NeedsReview {
+                reason: "Pick the matching game".into(),
+                candidates,
+            });
+        }
+        let games: Vec<Game> = candidates.into_iter().map(|c| c.game).collect();
+        Ok(assess_rom_candidates(rom, &games))
+    }
+
+    pub fn search_rom_candidates(
+        &self,
+        rom: &LocalRom,
+        custom_query: Option<&str>,
+    ) -> Result<Vec<CandidateMatch>> {
+        let query = custom_query
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rom.display_name.trim());
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let plats = if custom_query.is_some() {
+            Vec::new()
+        } else {
+            igdb_platforms_for_system(&rom.system)
+        };
+
+        let mut pool: Vec<Game> = Vec::new();
+        let mut seen: HashSet<GameKey> = HashSet::new();
+
+        if !plats.is_empty() {
+            let filter = SearchFilter {
+                search: Some(query.to_string()),
+                platforms: Some(plats),
+                limit: Some(10),
+                offset: Some(0),
+                sort: Some("user_rating".into()),
+                descending: Some(true),
+                ..Default::default()
+            };
+            if let Ok(sr) = self.search_games(&filter) {
+                for g in sr.games {
+                    if seen.insert(g.key()) {
+                        pool.push(g);
+                    }
+                }
+            }
+        }
+
+        let ranked_first = rank_candidates_for_rom(rom, &pool);
+        let has_platform_match = ranked_first
+            .first()
+            .map(|c| c.platform_matched && c.title_score >= 86)
+            .unwrap_or(false);
+        if !has_platform_match || custom_query.is_some() {
+            let filter = SearchFilter {
+                search: Some(query.to_string()),
+                limit: Some(10),
+                offset: Some(0),
+                sort: Some("user_rating".into()),
+                descending: Some(true),
+                ..Default::default()
+            };
+            let sr = self.search_games(&filter)?;
+            for g in sr.games {
+                if seen.insert(g.key()) {
+                    pool.push(g);
+                }
+            }
+        }
+
+        if custom_query.is_some() {
+            let expects_platform = !igdb_platforms_for_system(&rom.system).is_empty();
+            let mut out: Vec<CandidateMatch> = pool
+                .into_iter()
+                .map(|g| {
+                    evaluate_rom_candidate(rom, &g).unwrap_or(CandidateMatch {
+                        game: g,
+                        title_score: 0,
+                        total_score: 0,
+                        platform_matched: !expects_platform,
+                    })
+                })
+                .collect();
+            out.sort_by(|a, b| {
+                b.platform_matched
+                    .cmp(&a.platform_matched)
+                    .then_with(|| b.total_score.cmp(&a.total_score))
+            });
+            out.truncate(10);
+            Ok(out)
+        } else {
+            let mut ranked = rank_candidates_for_rom(rom, &pool);
+            ranked.truncate(6);
+            Ok(ranked)
+        }
+    }
+
     pub fn remove_game_from_list(&self, list_id: &str, source: &str, game_id: i64) -> Result<()> {
         self.apply_headers(self.agent.delete(&self.url(&format!(
             "/api/lists/{}/items/{}/{}",
@@ -323,8 +484,27 @@ pub enum ApiCommand {
         pinned: bool,
         name: String,
     },
+    MatchDeviceRoms {
+        job_id: u64,
+        roms: Vec<LocalRom>,
+    },
+    CancelDeviceMatch,
+    LookupSingleRom {
+        rom: LocalRom,
+        custom_query: Option<String>,
+    },
+    BulkAddToList {
+        list_id: String,
+        list_name: String,
+        games: Vec<Game>,
+    },
+    CreateListAndBulkAdd {
+        list_name: String,
+        games: Vec<Game>,
+    },
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ApiEvent {
     LibrarySynced(Result<LibraryPayload, String>),
     ConnectionTested(Result<StatusPayload, String>),
@@ -345,6 +525,37 @@ pub enum ApiEvent {
         id: String,
         name: String,
     },
+    DeviceRomMatched {
+        job_id: u64,
+        rom_key: String,
+        assessment: MatchAssessment,
+        done: usize,
+        total: usize,
+    },
+    DeviceMatchFinished {
+        job_id: u64,
+        matched: usize,
+        needs_review: usize,
+        checked: usize,
+        cancelled: bool,
+    },
+    SingleRomLookupDone {
+        rom_key: String,
+        rom: LocalRom,
+        candidates: Vec<CandidateMatch>,
+        error: Option<String>,
+    },
+    BulkImportProgress {
+        list_name: String,
+        done: usize,
+        total: usize,
+    },
+    BulkImportDone {
+        list_name: String,
+        added: usize,
+        already_present: usize,
+        failed: usize,
+    },
 }
 
 pub struct ApiWorker {
@@ -359,6 +570,7 @@ impl ApiWorker {
 
         thread::spawn(move || {
             let mut client = ApiClient::new(server_url, api_key);
+            let mut active_match_cancel: Option<Arc<AtomicBool>> = None;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     ApiCommand::Reconfigure {
@@ -552,6 +764,106 @@ impl ApiWorker {
                             }
                         }
                     }
+                    ApiCommand::CancelDeviceMatch => {
+                        if let Some(flag) = active_match_cancel.take() {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    ApiCommand::MatchDeviceRoms { job_id, roms } => {
+                        if let Some(prev) = active_match_cancel.take() {
+                            prev.store(true, Ordering::Relaxed);
+                        }
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        active_match_cancel = Some(cancel.clone());
+                        let match_client = client.clone();
+                        let tx = evt_tx.clone();
+                        thread::spawn(move || {
+                            let total = roms.len();
+                            let mut matched = 0usize;
+                            let mut needs_review = 0usize;
+                            let mut checked = 0usize;
+                            let mut cancelled = false;
+                            for rom in roms {
+                                if cancel.load(Ordering::Relaxed) {
+                                    cancelled = true;
+                                    break;
+                                }
+                                checked += 1;
+                                let assessment = match_client
+                                    .match_rom_in_catalog(&rom, None)
+                                    .unwrap_or(MatchAssessment::None);
+                                match assessment {
+                                    MatchAssessment::Confident(_) => matched += 1,
+                                    MatchAssessment::NeedsReview { .. } => needs_review += 1,
+                                    MatchAssessment::None => {}
+                                }
+                                let _ = tx.send(ApiEvent::DeviceRomMatched {
+                                    job_id,
+                                    rom_key: rom.dedup_key(),
+                                    assessment,
+                                    done: checked,
+                                    total,
+                                });
+                                if checked < total && !cancel.load(Ordering::Relaxed) {
+                                    thread::sleep(Duration::from_millis(90));
+                                }
+                            }
+                            let _ = tx.send(ApiEvent::DeviceMatchFinished {
+                                job_id,
+                                matched,
+                                needs_review,
+                                checked,
+                                cancelled,
+                            });
+                        });
+                    }
+                    ApiCommand::LookupSingleRom { rom, custom_query } => {
+                        let lookup_client = client.clone();
+                        let tx = evt_tx.clone();
+                        thread::spawn(move || {
+                            let rom_key = rom.dedup_key();
+                            match lookup_client.search_rom_candidates(&rom, custom_query.as_deref())
+                            {
+                                Ok(candidates) => {
+                                    let _ = tx.send(ApiEvent::SingleRomLookupDone {
+                                        rom_key,
+                                        rom,
+                                        candidates,
+                                        error: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(ApiEvent::SingleRomLookupDone {
+                                        rom_key,
+                                        rom,
+                                        candidates: Vec::new(),
+                                        error: Some(e.to_string()),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    ApiCommand::BulkAddToList {
+                        list_id,
+                        list_name,
+                        games,
+                    } => {
+                        run_bulk_add(&client, &evt_tx, &list_id, &list_name, &games);
+                    }
+                    ApiCommand::CreateListAndBulkAdd { list_name, games } => {
+                        match client.create_list(&list_name) {
+                            Ok(id) => {
+                                let _ = evt_tx.send(ApiEvent::ListCreated {
+                                    id: id.clone(),
+                                    name: list_name.clone(),
+                                });
+                                run_bulk_add(&client, &evt_tx, &id, &list_name, &games);
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(ApiEvent::MutationFailed(e.to_string()));
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -587,6 +899,109 @@ pub fn load_cached_library(cache_dir: &Path) -> Option<LibraryPayload> {
     let path = cache_dir.join("library.json");
     let data = fs::read(path).ok()?;
     serde_json::from_slice(&data).ok()
+}
+
+pub fn save_device_matches(cache_dir: &Path, matches: &HashMap<String, Game>) -> Result<()> {
+    fs::create_dir_all(cache_dir)?;
+    let path = cache_dir.join("device_matches.json");
+    let data = serde_json::to_vec(matches)?;
+    fs::write(path, data)?;
+    Ok(())
+}
+
+pub fn load_device_matches(cache_dir: &Path) -> HashMap<String, Game> {
+    let path = cache_dir.join("device_matches.json");
+    let Ok(data) = fs::read(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&data).unwrap_or_default()
+}
+
+fn run_bulk_add(
+    client: &ApiClient,
+    evt_tx: &Sender<ApiEvent>,
+    list_id: &str,
+    list_name: &str,
+    games: &[Game],
+) {
+    let total = games.len();
+    if total == 0 {
+        let _ = evt_tx.send(ApiEvent::BulkImportDone {
+            list_name: list_name.to_string(),
+            added: 0,
+            already_present: 0,
+            failed: 0,
+        });
+        return;
+    }
+
+    let mut igdb_ids: Vec<i64> = Vec::new();
+    let mut other_games: Vec<&Game> = Vec::new();
+    let mut seen_igdb: HashSet<i64> = HashSet::new();
+    for g in games {
+        if g.source == "igdb" && g.id > 0 {
+            if seen_igdb.insert(g.id) {
+                igdb_ids.push(g.id);
+            }
+        } else {
+            other_games.push(g);
+        }
+    }
+
+    let mut added = 0usize;
+    let mut already_present = 0usize;
+    let mut failed = 0usize;
+    let mut done = 0usize;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    for (chunk_idx, chunk) in igdb_ids.chunks(100).enumerate() {
+        let key = format!("rocknix-{stamp}-{chunk_idx}");
+        match client.bulk_import_chunk(&key, list_id, chunk) {
+            Ok((a, p, f)) => {
+                added += a;
+                already_present += p;
+                failed += f;
+            }
+            Err(_) => {
+                // Fallback to per-item add if bulk endpoint fails on a specific server/batch
+                for &gid in chunk {
+                    match client.add_game_to_list(list_id, gid, "igdb") {
+                        Ok(()) => added += 1,
+                        Err(_) => failed += 1,
+                    }
+                }
+            }
+        }
+        done += chunk.len();
+        let _ = evt_tx.send(ApiEvent::BulkImportProgress {
+            list_name: list_name.to_string(),
+            done: done.min(total),
+            total,
+        });
+    }
+
+    for g in other_games {
+        match client.add_game_to_list(list_id, g.id, &g.source) {
+            Ok(()) => added += 1,
+            Err(_) => failed += 1,
+        }
+        done += 1;
+        let _ = evt_tx.send(ApiEvent::BulkImportProgress {
+            list_name: list_name.to_string(),
+            done: done.min(total),
+            total,
+        });
+    }
+
+    let _ = evt_tx.send(ApiEvent::BulkImportDone {
+        list_name: list_name.to_string(),
+        added,
+        already_present,
+        failed,
+    });
 }
 
 #[cfg(test)]

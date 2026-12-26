@@ -1,4 +1,6 @@
-use crate::api::{load_cached_library, ApiCommand, ApiEvent, ApiWorker};
+use crate::api::{
+    load_cached_library, load_device_matches, save_device_matches, ApiCommand, ApiEvent, ApiWorker,
+};
 use crate::config::AppConfig;
 use crate::demo::{demo_library_payload, demo_media_for, demo_search};
 use crate::images::ImageCache;
@@ -8,7 +10,11 @@ use crate::model::{
     StatusPayload,
 };
 use crate::osk::{OnScreenKeyboard, OskAction};
-use crate::roms::{write_launch_handoff, LocalRom, RomIndex, RomMatch};
+use crate::roms::{
+    assess_rom_candidates, match_roms_against_library, rank_candidates_for_rom,
+    write_launch_handoff, CandidateMatch, LocalRom, MatchAssessment, RomIndex, RomMatch,
+    SystemBucket,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -124,6 +130,82 @@ impl DiscoverPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceFilter {
+    All,
+    Matched,
+    NeedsReview,
+    Unmatched,
+    Selected,
+}
+
+impl DeviceFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceFilter::All => "All",
+            DeviceFilter::Matched => "Matched",
+            DeviceFilter::NeedsReview => "Review",
+            DeviceFilter::Unmatched => "Unmatched",
+            DeviceFilter::Selected => "Selected",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DeviceFilter::All => DeviceFilter::Matched,
+            DeviceFilter::Matched => DeviceFilter::NeedsReview,
+            DeviceFilter::NeedsReview => DeviceFilter::Unmatched,
+            DeviceFilter::Unmatched => DeviceFilter::Selected,
+            DeviceFilter::Selected => DeviceFilter::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DeviceMatchStatus {
+    /// Platform-verified unique match (or user-verified) safe for auto-selection & auto-import.
+    Confident {
+        game: Box<Game>,
+        platform_matched: bool,
+        from_library: bool,
+        user_verified: bool,
+    },
+    /// Multiple duplicate candidates, platform mismatch, or fuzzy title — asks user for advice.
+    NeedsReview {
+        reason: String,
+        candidates: Vec<CandidateMatch>,
+    },
+    /// Explicitly skipped by user.
+    Skipped,
+    /// Not yet matched.
+    Unmatched,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceRomEntry {
+    pub rom: LocalRom,
+    pub key: String,
+    pub status: DeviceMatchStatus,
+    pub checked: bool,
+}
+
+impl DeviceRomEntry {
+    pub fn matched_game(&self) -> Option<&Game> {
+        match &self.status {
+            DeviceMatchStatus::Confident { game, .. } => Some(game.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn needs_review(&self) -> bool {
+        matches!(self.status, DeviceMatchStatus::NeedsReview { .. })
+    }
+
+    pub fn is_unmatched(&self) -> bool {
+        matches!(self.status, DeviceMatchStatus::Unmatched)
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Screen {
@@ -146,6 +228,7 @@ pub enum Screen {
         action_col: usize, // 0=Play/Find ROM, 1=Screenshots/Progress, 2=Custom Lists, 3=Review
         media_col: usize, // selected screenshot thumbnail index
     },
+    DeviceGames,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +236,10 @@ pub enum OskTarget {
     CatalogSearch,
     ListFilter,
     CreateList,
+    CreateListAndImport {
+        games: Vec<Game>,
+        set_auto_import: bool,
+    },
     RenameList {
         id: String,
     },
@@ -162,6 +249,9 @@ pub enum OskTarget {
     },
     RomSearch {
         game: Game,
+    },
+    DeviceRomManualSearch {
+        rom: LocalRom,
     },
     ServerUrl,
     ApiKey,
@@ -206,6 +296,25 @@ pub enum Modal {
         game: Game,
         items: Vec<GameMediaItem>,
         index: usize,
+    },
+    PickTargetList {
+        games: Vec<Game>,
+        selected: usize,
+        set_auto_import: bool,
+        auto_import_only: bool,
+    },
+    DeviceRomActions {
+        rom_key: String,
+        selected: usize,
+    },
+    RomMatchPicker {
+        rom_key: String,
+        rom: LocalRom,
+        reason: String,
+        candidates: Vec<CandidateMatch>,
+        loading: bool,
+        selected: usize,
+        custom_query: Option<String>,
     },
 }
 
@@ -272,6 +381,29 @@ pub struct App {
     pub settings_selected: usize,
     pub settings_scroll_y: f32,
     pub settings_target_scroll_y: f32,
+
+    // On-device ROM discovery & auto-import state
+    pub cache_dir: PathBuf,
+    pub device_match_cache: HashMap<String, Game>,
+    pub device_skipped: HashSet<String>,
+    pub device_entries: Vec<DeviceRomEntry>,
+    pub device_buckets: Vec<SystemBucket>,
+    pub device_system_idx: usize,
+    pub device_filter: DeviceFilter,
+    pub device_selected: usize,
+    pub device_scroll_y: f32,
+    pub device_target_scroll_y: f32,
+    pub device_matching: bool,
+    pub device_match_job_id: u64,
+    pub device_match_done: usize,
+    pub device_match_total: usize,
+    pub device_import_in_flight: bool,
+    pub device_import_done: usize,
+    pub device_import_total: usize,
+    pub device_import_list_name: String,
+    auto_import_ran_for_scan: bool,
+    pending_auto_import_list_name: Option<String>,
+    auto_import_match_buffer: Vec<Game>,
 }
 
 impl App {
@@ -313,6 +445,8 @@ impl App {
             (LibraryStore::default(), ConnectionState::Connecting)
         };
 
+        let device_match_cache = load_device_matches(&cache_dir);
+
         let mut app = Self {
             config,
             config_path,
@@ -352,6 +486,27 @@ impl App {
             settings_selected: 0,
             settings_scroll_y: 0.0,
             settings_target_scroll_y: 0.0,
+            cache_dir,
+            device_match_cache,
+            device_skipped: HashSet::new(),
+            device_entries: Vec::new(),
+            device_buckets: Vec::new(),
+            device_system_idx: 0,
+            device_filter: DeviceFilter::All,
+            device_selected: 0,
+            device_scroll_y: 0.0,
+            device_target_scroll_y: 0.0,
+            device_matching: false,
+            device_match_job_id: 0,
+            device_match_done: 0,
+            device_match_total: 0,
+            device_import_in_flight: false,
+            device_import_done: 0,
+            device_import_total: 0,
+            device_import_list_name: String::new(),
+            auto_import_ran_for_scan: false,
+            pending_auto_import_list_name: None,
+            auto_import_match_buffer: Vec::new(),
         };
 
         if app.config.demo_mode {
@@ -398,6 +553,7 @@ impl App {
     }
 
     pub fn rescan_roms(&mut self) {
+        self.auto_import_ran_for_scan = false;
         self.rom_scan_rx = Some(RomIndex::spawn_scan());
         self.notify("Scanning /storage/roms...", false);
     }
@@ -411,9 +567,11 @@ impl App {
                 let n = idx.roms.len();
                 self.rom_index = idx;
                 self.rom_scan_rx = None;
+                self.refresh_device_entries();
                 if n > 0 && self.tick > 15 {
                     self.notify(format!("Indexed {n} local ROMs & ports"), false);
                 }
+                self.maybe_run_auto_import();
             }
         }
 
@@ -429,6 +587,7 @@ impl App {
         lerp(&mut self.lists_scroll_y, self.lists_target_scroll_y);
         lerp(&mut self.discover_scroll_y, self.discover_target_scroll_y);
         lerp(&mut self.settings_scroll_y, self.settings_target_scroll_y);
+        lerp(&mut self.device_scroll_y, self.device_target_scroll_y);
         if let Some(Screen::ListDetail {
             scroll_y,
             target_scroll_y,
@@ -463,6 +622,10 @@ impl App {
                         self.conn = ConnectionState::Online;
                         self.last_error = None;
                         self.notify(format!("Synced {count} lists"), false);
+                        if self.rom_index.ready {
+                            self.refresh_device_entries();
+                            self.maybe_run_auto_import();
+                        }
                     }
                     Err(e) => {
                         self.conn = ConnectionState::Offline;
@@ -518,8 +681,180 @@ impl App {
                 }
             }
             ApiEvent::ListCreated { id, name } => {
-                self.store.local_create_list(id, name.clone());
+                self.store.local_create_list(id.clone(), name.clone());
+                if self.pending_auto_import_list_name.as_deref() == Some(name.as_str()) {
+                    self.pending_auto_import_list_name = None;
+                    self.config.auto_import_list_id = id;
+                    self.save_config_quiet();
+                }
                 self.notify(format!("Created list \"{name}\""), false);
+                if !self.config.demo_mode && !self.device_import_in_flight {
+                    self.trigger_sync();
+                }
+            }
+            ApiEvent::DeviceRomMatched {
+                job_id,
+                rom_key,
+                assessment,
+                done,
+                total,
+            } => {
+                if job_id != self.device_match_job_id {
+                    return;
+                }
+                self.device_match_done = done;
+                self.device_match_total = total;
+                match assessment {
+                    MatchAssessment::Confident(cand) => {
+                        let best = cand.game;
+                        self.device_match_cache
+                            .insert(rom_key.clone(), best.clone());
+                        if let Some(entry) =
+                            self.device_entries.iter_mut().find(|e| e.key == rom_key)
+                        {
+                            entry.status = DeviceMatchStatus::Confident {
+                                game: Box::new(best.clone()),
+                                platform_matched: cand.platform_matched,
+                                from_library: false,
+                                user_verified: false,
+                            };
+                            entry.checked = true;
+                        }
+                        // Only auto-import confident, platform-verified matches!
+                        let auto_id = self.config.auto_import_list_id.clone();
+                        if !auto_id.is_empty() && !self.game_is_in_list(&best.key(), &auto_id) {
+                            self.auto_import_match_buffer.push(best);
+                        }
+                    }
+                    MatchAssessment::NeedsReview { reason, candidates } => {
+                        // Never auto-check or auto-import ambiguous/duplicate/wrong-platform ROMs!
+                        if let Some(entry) =
+                            self.device_entries.iter_mut().find(|e| e.key == rom_key)
+                        {
+                            entry.status = DeviceMatchStatus::NeedsReview { reason, candidates };
+                            entry.checked = false;
+                        }
+                    }
+                    MatchAssessment::None => {}
+                }
+            }
+            ApiEvent::DeviceMatchFinished {
+                job_id,
+                matched,
+                needs_review,
+                checked,
+                cancelled,
+            } => {
+                if job_id != self.device_match_job_id {
+                    return;
+                }
+                self.device_matching = false;
+                let _ = save_device_matches(&self.cache_dir, &self.device_match_cache);
+                let buffered = std::mem::take(&mut self.auto_import_match_buffer);
+                if !buffered.is_empty() && !self.config.auto_import_list_id.is_empty() {
+                    let auto_id = self.config.auto_import_list_id.clone();
+                    if self.store.list_by_id(&auto_id).is_some() {
+                        self.execute_bulk_import_to_list(auto_id, buffered, true);
+                        if needs_review > 0 {
+                            self.notify(
+                                format!(
+                                    "Auto-imported new matches • {needs_review} duplicates need review"
+                                ),
+                                false,
+                            );
+                        }
+                        return;
+                    }
+                }
+                if cancelled {
+                    self.notify(
+                        format!("Stopped matching ({matched}/{checked} found)"),
+                        false,
+                    );
+                } else if matched > 0 && needs_review > 0 {
+                    self.notify(
+                        format!("Matched {matched} • {needs_review} duplicates need your review"),
+                        false,
+                    );
+                } else if matched > 0 {
+                    self.notify(
+                        format!("Matched {matched} of {checked} ROMs in catalog"),
+                        false,
+                    );
+                } else if needs_review > 0 {
+                    self.notify(
+                        format!(
+                            "{needs_review} ROMs have duplicate/platform matches — press A to pick"
+                        ),
+                        false,
+                    );
+                } else if checked > 0 {
+                    self.notify(format!("Checked {checked} ROMs — no new matches"), false);
+                }
+            }
+            ApiEvent::SingleRomLookupDone {
+                rom_key,
+                rom,
+                candidates,
+                error,
+            } => {
+                if let Some(err) = error {
+                    self.notify(format!("Catalog lookup failed: {err}"), true);
+                }
+                if let Some(Modal::RomMatchPicker {
+                    rom_key: active_key,
+                    candidates: active_cands,
+                    loading,
+                    selected,
+                    ..
+                }) = self.modal.as_mut()
+                {
+                    if *active_key == rom_key {
+                        *active_cands = candidates;
+                        *loading = false;
+                        *selected = 0;
+                    }
+                } else {
+                    self.modal = Some(Modal::RomMatchPicker {
+                        rom_key,
+                        rom,
+                        reason: "Pick the matching game".into(),
+                        candidates,
+                        loading: false,
+                        selected: 0,
+                        custom_query: None,
+                    });
+                }
+            }
+            ApiEvent::BulkImportProgress {
+                list_name,
+                done,
+                total,
+            } => {
+                self.device_import_in_flight = true;
+                self.device_import_done = done;
+                self.device_import_total = total;
+                self.device_import_list_name = list_name;
+            }
+            ApiEvent::BulkImportDone {
+                list_name,
+                added,
+                already_present,
+                failed,
+            } => {
+                self.device_import_in_flight = false;
+                self.device_import_done = 0;
+                self.device_import_total = 0;
+                let msg = if failed > 0 {
+                    format!(
+                        "Imported {added} to \"{list_name}\" ({already_present} already in, {failed} failed)"
+                    )
+                } else if already_present > 0 {
+                    format!("Imported {added} to \"{list_name}\" ({already_present} already in)")
+                } else {
+                    format!("Imported {added} games to \"{list_name}\"")
+                };
+                self.notify(msg, failed > 0 && added == 0);
                 if !self.config.demo_mode {
                     self.trigger_sync();
                 }
@@ -983,6 +1318,249 @@ impl App {
                     }
                 }
             }
+            Modal::PickTargetList {
+                games,
+                selected,
+                set_auto_import,
+                auto_import_only,
+            } => {
+                // Ordered lists: In Library first, then other built-in, then custom lists
+                let lists = self.ordered_target_lists();
+                // Rows:
+                //   if !auto_import_only:
+                //     0 = + New List & Import
+                //     1 = Auto-Import Future ROMs: ON/OFF
+                //     2.. = lists
+                //   if auto_import_only (from Settings):
+                //     0 = Turn Auto-Import OFF
+                //     1 = + Create New Auto-Import List
+                //     2.. = lists
+                let total = lists.len() + 2;
+                match btn {
+                    Button::Up => *selected = (*selected + total - 1) % total,
+                    Button::Down => *selected = (*selected + 1) % total,
+                    Button::B => return,
+                    Button::Left | Button::Right if !*auto_import_only && *selected == 1 => {
+                        *set_auto_import = !*set_auto_import;
+                    }
+                    Button::A => {
+                        if *auto_import_only {
+                            if *selected == 0 {
+                                self.config.auto_import_list_id.clear();
+                                self.save_config_quiet();
+                                self.notify("Auto-Import turned OFF", false);
+                                return;
+                            } else if *selected == 1 {
+                                let g = games.clone();
+                                self.open_osk(
+                                    "New Auto-Import List",
+                                    "e.g. On RG35XXSP, Handheld ROMs",
+                                    "On RG35XXSP",
+                                    48,
+                                    OskTarget::CreateListAndImport {
+                                        games: g,
+                                        set_auto_import: true,
+                                    },
+                                );
+                                return;
+                            } else if let Some((lid, lname)) = lists.get(*selected - 2).cloned() {
+                                self.config.auto_import_list_id = lid.clone();
+                                self.save_config_quiet();
+                                self.auto_import_ran_for_scan = false;
+                                if !games.is_empty() {
+                                    self.execute_bulk_import_to_list(lid, games.clone(), true);
+                                } else {
+                                    self.notify(format!("Auto-Import set to \"{lname}\""), false);
+                                    self.maybe_run_auto_import();
+                                }
+                                return;
+                            }
+                        } else if *selected == 0 {
+                            let g = games.clone();
+                            let auto = *set_auto_import;
+                            self.open_osk(
+                                "New List for Device Games",
+                                "e.g. On RG35XXSP, GBA Collection",
+                                "On RG35XXSP",
+                                48,
+                                OskTarget::CreateListAndImport {
+                                    games: g,
+                                    set_auto_import: auto,
+                                },
+                            );
+                            return;
+                        } else if *selected == 1 {
+                            *set_auto_import = !*set_auto_import;
+                        } else if let Some((lid, _)) = lists.get(*selected - 2).cloned() {
+                            self.execute_bulk_import_to_list(lid, games.clone(), *set_auto_import);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Some(modal);
+            }
+            Modal::DeviceRomActions { rom_key, selected } => {
+                let has_match = self
+                    .device_entries
+                    .iter()
+                    .find(|e| e.key == *rom_key)
+                    .and_then(|e| e.matched_game())
+                    .is_some();
+                let total = 6;
+                match btn {
+                    Button::Up => *selected = (*selected + total - 1) % total,
+                    Button::Down => *selected = (*selected + 1) % total,
+                    Button::B | Button::X => return,
+                    Button::A => {
+                        let entry = self
+                            .device_entries
+                            .iter()
+                            .find(|e| e.key == *rom_key)
+                            .cloned();
+                        match *selected {
+                            0 => {
+                                if let Some(ref e) = entry {
+                                    if let Some(g) = e.matched_game().cloned() {
+                                        self.push_game_detail(g);
+                                        return;
+                                    } else {
+                                        self.open_rom_match_picker(e.rom.clone(), None);
+                                        return;
+                                    }
+                                }
+                            }
+                            1 => {
+                                if let Some(ref e) = entry {
+                                    self.open_rom_match_picker(e.rom.clone(), None);
+                                    return;
+                                }
+                            }
+                            2 => {
+                                if let Some(ref e) = entry {
+                                    self.launch_local_rom(&e.rom);
+                                    return;
+                                }
+                            }
+                            3 => {
+                                let indices = self.device_visible_indices();
+                                let mut n = 0usize;
+                                for idx in indices {
+                                    if self.device_entries[idx].matched_game().is_some() {
+                                        self.device_entries[idx].checked = true;
+                                        n += 1;
+                                    }
+                                }
+                                self.notify(format!("Selected {n} matched games"), false);
+                                return;
+                            }
+                            4 => {
+                                let indices = self.device_visible_indices();
+                                for idx in indices {
+                                    self.device_entries[idx].checked = false;
+                                }
+                                self.notify("Cleared selection in this view", false);
+                                return;
+                            }
+                            5 => {
+                                self.rescan_roms();
+                                return;
+                            }
+                            _ => {}
+                        }
+                        if !has_match && *selected == 0 {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Some(modal);
+            }
+            Modal::RomMatchPicker {
+                rom_key,
+                rom,
+                candidates,
+                loading,
+                selected,
+                ..
+            } => {
+                // Rows: 0..candidates.len() = candidates, len = Manual Search, len+1 = Skip this ROM
+                let total = candidates.len() + 2;
+                match btn {
+                    Button::Up if !*loading => *selected = (*selected + total - 1) % total,
+                    Button::Down if !*loading => *selected = (*selected + 1) % total,
+                    Button::B => return,
+                    Button::Y => {
+                        let r = rom.clone();
+                        self.open_osk(
+                            format!("Search Catalog: {}", r.display_name),
+                            "Type exact game title...",
+                            r.display_name.clone(),
+                            80,
+                            OskTarget::DeviceRomManualSearch { rom: r },
+                        );
+                        return;
+                    }
+                    Button::A if !*loading => {
+                        if *selected < candidates.len() {
+                            let chosen = candidates[*selected].clone();
+                            let game = chosen.game.clone();
+                            self.device_skipped.remove(rom_key.as_str());
+                            self.device_match_cache
+                                .insert(rom_key.clone(), game.clone());
+                            let _ = save_device_matches(&self.cache_dir, &self.device_match_cache);
+                            if let Some(entry) =
+                                self.device_entries.iter_mut().find(|e| e.key == *rom_key)
+                            {
+                                entry.status = DeviceMatchStatus::Confident {
+                                    game: Box::new(game.clone()),
+                                    platform_matched: chosen.platform_matched,
+                                    from_library: false,
+                                    user_verified: true,
+                                };
+                                entry.checked = true;
+                            }
+                            // If auto-import is enabled, immediately import user-confirmed match!
+                            let auto_id = self.config.auto_import_list_id.clone();
+                            if !auto_id.is_empty()
+                                && self.store.list_by_id(&auto_id).is_some()
+                                && !self.game_is_in_list(&game.key(), &auto_id)
+                            {
+                                self.mutate_add_to_list(auto_id, game.clone());
+                            } else {
+                                self.notify(
+                                    format!("Matched {} → {}", rom.display_name, game.name),
+                                    false,
+                                );
+                            }
+                            return;
+                        } else if *selected == candidates.len() {
+                            let r = rom.clone();
+                            self.open_osk(
+                                format!("Search Catalog: {}", r.display_name),
+                                "Type exact game title...",
+                                r.display_name.clone(),
+                                80,
+                                OskTarget::DeviceRomManualSearch { rom: r },
+                            );
+                            return;
+                        } else {
+                            // Skip this ROM
+                            self.device_skipped.insert(rom_key.clone());
+                            if let Some(entry) =
+                                self.device_entries.iter_mut().find(|e| e.key == *rom_key)
+                            {
+                                entry.status = DeviceMatchStatus::Skipped;
+                                entry.checked = false;
+                            }
+                            self.notify(format!("Skipped {}", rom.display_name), false);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Some(modal);
+            }
         }
     }
 
@@ -1038,6 +1616,54 @@ impl App {
                 } else {
                     self.worker.send(ApiCommand::CreateList { name: trimmed });
                 }
+            }
+            OskTarget::CreateListAndImport {
+                games,
+                set_auto_import,
+            } => {
+                if trimmed.is_empty() {
+                    self.notify("List name cannot be empty", true);
+                    return;
+                }
+                if !self.require_writable() {
+                    return;
+                }
+                if self.config.demo_mode {
+                    let id = format!("custom-{}", self.tick);
+                    self.store.local_create_list(id.clone(), trimmed.clone());
+                    for g in &games {
+                        self.store.local_add_to_list(&id, g);
+                    }
+                    if set_auto_import {
+                        self.config.auto_import_list_id = id;
+                        self.save_config_quiet();
+                    }
+                    self.notify(
+                        format!("Created \"{trimmed}\" & added {} games", games.len()),
+                        false,
+                    );
+                } else {
+                    if set_auto_import {
+                        self.pending_auto_import_list_name = Some(trimmed.clone());
+                    }
+                    self.device_import_in_flight = true;
+                    self.device_import_done = 0;
+                    self.device_import_total = games.len();
+                    self.device_import_list_name = trimmed.clone();
+                    self.worker.send(ApiCommand::CreateListAndBulkAdd {
+                        list_name: trimmed.clone(),
+                        games,
+                    });
+                    self.notify(format!("Creating \"{trimmed}\" & importing..."), false);
+                }
+            }
+            OskTarget::DeviceRomManualSearch { rom } => {
+                let q = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                self.open_rom_match_picker(rom, q);
             }
             OskTarget::RenameList { id } => {
                 if trimmed.is_empty() {
@@ -1130,6 +1756,7 @@ impl App {
             }
             Screen::ListDetail { .. } => self.handle_list_detail_button(btn),
             Screen::GameDetail { .. } => self.handle_game_detail_button(btn),
+            Screen::DeviceGames => self.handle_device_games_button(btn),
         }
     }
 
@@ -1182,6 +1809,9 @@ impl App {
                 if cols > 1 {
                     self.home_col = (self.home_col + 1) % cols;
                 }
+            }
+            Button::Select => {
+                self.open_device_games();
             }
             Button::Y => {
                 self.set_tab(Tab::Discover);
@@ -1318,6 +1948,10 @@ impl App {
                     list_id: id,
                     selected: 0,
                 });
+            }
+            Button::Select => {
+                self.open_device_games();
+                return;
             }
             Button::Y => {
                 self.open_osk(
@@ -1464,13 +2098,24 @@ impl App {
     }
 
     fn handle_settings_button(&mut self, btn: Button) {
-        const TOTAL: usize = 11;
+        const TOTAL: usize = 13;
         match btn {
             Button::Up => self.settings_selected = (self.settings_selected + TOTAL - 1) % TOTAL,
             Button::Down => self.settings_selected = (self.settings_selected + 1) % TOTAL,
             Button::A => match self.settings_selected {
                 0 => self.trigger_sync(),
-                1 => {
+                1 => self.open_device_games(),
+                2 => {
+                    self.refresh_device_entries();
+                    let games = self.device_confident_games();
+                    self.modal = Some(Modal::PickTargetList {
+                        games,
+                        selected: 0,
+                        set_auto_import: true,
+                        auto_import_only: true,
+                    });
+                }
+                3 => {
                     self.config.large_text = !self.config.large_text;
                     self.save_config_quiet();
                     let label = if self.config.large_text {
@@ -1480,7 +2125,7 @@ impl App {
                     };
                     self.notify(format!("Text size: {label}"), false);
                 }
-                2 => {
+                4 => {
                     self.config.swap_ab = !self.config.swap_ab;
                     self.save_config_quiet();
                     let label = if self.config.swap_ab {
@@ -1490,7 +2135,7 @@ impl App {
                     };
                     self.notify(format!("A/B buttons: {label}"), false);
                 }
-                3 => {
+                5 => {
                     self.config.grid_view = !self.config.grid_view;
                     self.save_config_quiet();
                     let mode = if self.config.grid_view {
@@ -1500,8 +2145,8 @@ impl App {
                     };
                     self.notify(format!("Default view: {mode}"), false);
                 }
-                4 => self.rescan_roms(),
-                5 => {
+                6 => self.rescan_roms(),
+                7 => {
                     if self.config.demo_mode {
                         self.notify("Running in local Demo Mode", false);
                     } else {
@@ -1509,21 +2154,21 @@ impl App {
                         self.notify("Testing server connection...", false);
                     }
                 }
-                6 => self.open_osk(
+                8 => self.open_osk(
                     "Game List Server URL",
                     "https://gamelist.thoughtbubble.dev",
                     self.config.server_url.clone(),
                     160,
                     OskTarget::ServerUrl,
                 ),
-                7 => self.open_osk(
+                9 => self.open_osk(
                     "API Key (glk_...)",
                     "Paste or enter write/read key",
                     self.config.api_key.clone(),
                     160,
                     OskTarget::ApiKey,
                 ),
-                8 => {
+                10 => {
                     self.config.demo_mode = !self.config.demo_mode;
                     self.save_config_quiet();
                     if self.config.demo_mode {
@@ -1538,11 +2183,11 @@ impl App {
                         self.trigger_discover();
                     }
                 }
-                9 => {
+                11 => {
                     let removed = self.images.clear_disk_cache();
                     self.notify(format!("Cleared {removed} cached covers"), false);
                 }
-                10 => {
+                12 => {
                     self.should_quit = true;
                 }
                 _ => {}
@@ -2175,5 +2820,591 @@ impl App {
     #[allow(dead_code)]
     pub fn game_is_in_list(&self, key: &GameKey, list_id: &str) -> bool {
         self.store.personal_for(key).list_ids.contains(list_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // ON-DEVICE ROM DISCOVERY & AUTO-IMPORT
+    // -----------------------------------------------------------------------
+
+    pub fn auto_import_list_name(&self) -> Option<String> {
+        let id = self.config.auto_import_list_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        self.store.list_by_id(id).map(|l| l.display_name())
+    }
+
+    /// Returns all owned lists ordered with `In Library` first, then other built-in Pad lists,
+    /// then custom lists alphabetically — ideal for the device import target picker.
+    pub fn ordered_target_lists(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(owned) = self.store.list_by_tone(PadTone::Owned) {
+            out.push((owned.id.clone(), owned.display_name()));
+        }
+        for tone in PadTone::ALL {
+            if tone == PadTone::Owned {
+                continue;
+            }
+            if let Some(l) = self.store.list_by_tone(tone) {
+                out.push((l.id.clone(), l.display_name()));
+            }
+        }
+        for l in &self.store.payload.lists {
+            if !l.built_in {
+                out.push((l.id.clone(), l.display_name()));
+            }
+        }
+        out
+    }
+
+    pub fn open_device_games(&mut self) {
+        self.refresh_device_entries();
+        self.device_selected = 0;
+        self.device_scroll_y = 0.0;
+        self.device_target_scroll_y = 0.0;
+        if !matches!(self.current_screen(), Screen::DeviceGames) {
+            self.stack.push(Screen::DeviceGames);
+        }
+        // Automatically start matching unmatched ROMs in the background if online
+        if !self.config.demo_mode && !self.device_matching {
+            let has_unmatched = self.device_entries.iter().any(|e| e.is_unmatched());
+            if has_unmatched {
+                self.start_device_catalog_match(40);
+            }
+        }
+    }
+
+    pub fn refresh_device_entries(&mut self) {
+        let unique = self.rom_index.unique_roms();
+        self.device_buckets = self.rom_index.system_buckets();
+        if self.device_system_idx > self.device_buckets.len() {
+            self.device_system_idx = 0;
+        }
+
+        let prev_checked: HashMap<String, bool> = self
+            .device_entries
+            .iter()
+            .map(|e| (e.key.clone(), e.checked))
+            .collect();
+        let prev_review: HashMap<String, DeviceMatchStatus> = self
+            .device_entries
+            .iter()
+            .filter(|e| matches!(e.status, DeviceMatchStatus::NeedsReview { .. }))
+            .map(|e| (e.key.clone(), e.status.clone()))
+            .collect();
+
+        let lib_games: Vec<&Game> = self.store.games_by_key.values().collect();
+        let lib_matches = match_roms_against_library(&unique, &lib_games);
+
+        let mut entries = Vec::with_capacity(unique.len());
+        for rom in unique {
+            let key = rom.dedup_key();
+            let status = if self.device_skipped.contains(&key) {
+                DeviceMatchStatus::Skipped
+            } else if let Some(cached_game) = self.device_match_cache.get(&key) {
+                DeviceMatchStatus::Confident {
+                    game: Box::new(cached_game.clone()),
+                    platform_matched: true,
+                    from_library: false,
+                    user_verified: true,
+                }
+            } else if let Some(assessment) = lib_matches.get(&key) {
+                match assessment {
+                    MatchAssessment::Confident(cand) => DeviceMatchStatus::Confident {
+                        game: Box::new(cand.game.clone()),
+                        platform_matched: cand.platform_matched,
+                        from_library: true,
+                        user_verified: false,
+                    },
+                    MatchAssessment::NeedsReview { reason, candidates } => {
+                        DeviceMatchStatus::NeedsReview {
+                            reason: reason.clone(),
+                            candidates: candidates.clone(),
+                        }
+                    }
+                    MatchAssessment::None => DeviceMatchStatus::Unmatched,
+                }
+            } else if let Some(prev_rev) = prev_review.get(&key) {
+                prev_rev.clone()
+            } else {
+                DeviceMatchStatus::Unmatched
+            };
+
+            let is_confident = matches!(status, DeviceMatchStatus::Confident { .. });
+            let checked = if is_confident {
+                prev_checked.get(&key).copied().unwrap_or(true)
+            } else {
+                false
+            };
+
+            entries.push(DeviceRomEntry {
+                rom,
+                key,
+                status,
+                checked,
+            });
+        }
+
+        // Order: NeedsReview (ask user!) & Confident first? Keep alphabetical within each bucket,
+        // or show NeedsReview at the top when Review filter is chosen. Alphabetical is easiest to browse!
+        self.device_entries = entries;
+    }
+
+    pub fn active_device_system(&self) -> Option<&str> {
+        if self.device_system_idx == 0 {
+            None
+        } else {
+            self.device_buckets
+                .get(self.device_system_idx - 1)
+                .map(|b| b.system.as_str())
+        }
+    }
+
+    pub fn device_visible_indices(&self) -> Vec<usize> {
+        let sys_filter = self.active_device_system().map(|s| s.to_string());
+        self.device_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if let Some(ref sys) = sys_filter {
+                    if e.rom.system != *sys {
+                        return false;
+                    }
+                }
+                match self.device_filter {
+                    DeviceFilter::All => true,
+                    DeviceFilter::Matched => e.matched_game().is_some(),
+                    DeviceFilter::NeedsReview => e.needs_review(),
+                    DeviceFilter::Unmatched => e.is_unmatched(),
+                    DeviceFilter::Selected => e.checked && e.matched_game().is_some(),
+                }
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Returns `(total_in_sys, matched_in_sys, needs_review_in_sys, selected_total)`.
+    pub fn device_counts(&self) -> (usize, usize, usize, usize) {
+        let sys_filter = self.active_device_system().map(|s| s.to_string());
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut review = 0usize;
+        let mut selected = 0usize;
+        let mut seen_sel: HashSet<GameKey> = HashSet::new();
+        for e in &self.device_entries {
+            if e.checked {
+                if let Some(g) = e.matched_game() {
+                    if seen_sel.insert(g.key()) {
+                        selected += 1;
+                    }
+                }
+            }
+            if let Some(ref sys) = sys_filter {
+                if e.rom.system != *sys {
+                    continue;
+                }
+            }
+            total += 1;
+            if e.matched_game().is_some() {
+                matched += 1;
+            } else if e.needs_review() {
+                review += 1;
+            }
+        }
+        (total, matched, review, selected)
+    }
+
+    pub fn device_selected_games(&self) -> Vec<Game> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for e in &self.device_entries {
+            if e.checked {
+                if let Some(g) = e.matched_game() {
+                    if seen.insert(g.key()) {
+                        out.push(g.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn device_confident_games(&self) -> Vec<Game> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for e in &self.device_entries {
+            if let Some(g) = e.matched_game() {
+                if seen.insert(g.key()) {
+                    out.push(g.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn start_device_catalog_match(&mut self, max_batch: usize) {
+        let sys_filter = self.active_device_system().map(|s| s.to_string());
+        let to_match: Vec<LocalRom> = self
+            .device_entries
+            .iter()
+            .filter(|e| {
+                e.is_unmatched()
+                    && sys_filter
+                        .as_deref()
+                        .map(|s| e.rom.system == s)
+                        .unwrap_or(true)
+            })
+            .take(max_batch)
+            .map(|e| e.rom.clone())
+            .collect();
+
+        if to_match.is_empty() {
+            self.notify("All ROMs in this view are already checked", false);
+            return;
+        }
+
+        if self.config.demo_mode {
+            let all_demo = demo_search(&SearchFilter::default()).games;
+            let mut matched = 0usize;
+            let mut review = 0usize;
+            for rom in &to_match {
+                let key = rom.dedup_key();
+                let assessment = assess_rom_candidates(rom, &all_demo);
+                if let Some(entry) = self.device_entries.iter_mut().find(|e| e.key == key) {
+                    match assessment {
+                        MatchAssessment::Confident(c) => {
+                            matched += 1;
+                            entry.status = DeviceMatchStatus::Confident {
+                                game: Box::new(c.game),
+                                platform_matched: c.platform_matched,
+                                from_library: false,
+                                user_verified: false,
+                            };
+                            entry.checked = true;
+                        }
+                        MatchAssessment::NeedsReview { reason, candidates } => {
+                            review += 1;
+                            entry.status = DeviceMatchStatus::NeedsReview { reason, candidates };
+                            entry.checked = false;
+                        }
+                        MatchAssessment::None => {}
+                    }
+                }
+            }
+            self.notify(
+                format!("Demo match: {matched} confident, {review} need review"),
+                false,
+            );
+            return;
+        }
+
+        self.device_match_job_id += 1;
+        self.device_matching = true;
+        self.device_match_done = 0;
+        self.device_match_total = to_match.len();
+        self.worker.send(ApiCommand::MatchDeviceRoms {
+            job_id: self.device_match_job_id,
+            roms: to_match,
+        });
+    }
+
+    pub fn stop_device_catalog_match(&mut self) {
+        if self.device_matching {
+            self.device_matching = false;
+            self.worker.send(ApiCommand::CancelDeviceMatch);
+        }
+    }
+
+    pub fn open_rom_match_picker(&mut self, rom: LocalRom, custom_query: Option<String>) {
+        let rom_key = rom.dedup_key();
+        // If we already have NeedsReview candidates and no custom_query, show them immediately!
+        if custom_query.is_none() {
+            if let Some(entry) = self.device_entries.iter().find(|e| e.key == rom_key) {
+                if let DeviceMatchStatus::NeedsReview {
+                    ref reason,
+                    ref candidates,
+                } = entry.status
+                {
+                    if !candidates.is_empty() {
+                        self.modal = Some(Modal::RomMatchPicker {
+                            rom_key,
+                            rom,
+                            reason: reason.clone(),
+                            candidates: candidates.clone(),
+                            loading: false,
+                            selected: 0,
+                            custom_query: None,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        if self.config.demo_mode {
+            let filter = SearchFilter {
+                search: custom_query
+                    .clone()
+                    .or_else(|| Some(rom.display_name.clone())),
+                ..Default::default()
+            };
+            let sr = demo_search(&filter);
+            let candidates = rank_candidates_for_rom(&rom, &sr.games);
+            self.modal = Some(Modal::RomMatchPicker {
+                rom_key,
+                rom,
+                reason: "Pick the matching game".into(),
+                candidates,
+                loading: false,
+                selected: 0,
+                custom_query,
+            });
+            return;
+        }
+
+        self.modal = Some(Modal::RomMatchPicker {
+            rom_key,
+            rom: rom.clone(),
+            reason: "Searching Game List catalog...".into(),
+            candidates: Vec::new(),
+            loading: true,
+            selected: 0,
+            custom_query: custom_query.clone(),
+        });
+        self.worker
+            .send(ApiCommand::LookupSingleRom { rom, custom_query });
+    }
+
+    pub fn execute_bulk_import_to_list(
+        &mut self,
+        list_id: String,
+        games: Vec<Game>,
+        set_auto_import: bool,
+    ) {
+        if !self.require_writable() {
+            return;
+        }
+        let list_name = self
+            .store
+            .list_by_id(&list_id)
+            .map(|l| l.display_name())
+            .unwrap_or_else(|| "List".into());
+
+        if set_auto_import && self.config.auto_import_list_id != list_id {
+            self.config.auto_import_list_id = list_id.clone();
+            self.save_config_quiet();
+        }
+
+        // Only send games not already present in the target list
+        let mut to_add: Vec<Game> = Vec::new();
+        let mut seen: HashSet<GameKey> = HashSet::new();
+        let mut already = 0usize;
+        for g in games {
+            let k = g.key();
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            if self.game_is_in_list(&k, &list_id) {
+                already += 1;
+            } else {
+                to_add.push(g);
+            }
+        }
+
+        if to_add.is_empty() {
+            if already > 0 {
+                self.notify(
+                    format!("All {already} selected games are already in \"{list_name}\""),
+                    false,
+                );
+            } else {
+                self.notify("No matched games selected to import", false);
+            }
+            return;
+        }
+
+        if self.config.demo_mode {
+            let added = to_add.len();
+            for g in &to_add {
+                self.store.local_add_to_list(&list_id, g);
+            }
+            self.notify(format!("Imported {added} games to \"{list_name}\""), false);
+            return;
+        }
+
+        self.device_import_in_flight = true;
+        self.device_import_done = 0;
+        self.device_import_total = to_add.len();
+        self.device_import_list_name = list_name.clone();
+        self.notify(
+            format!("Importing {} games to \"{list_name}\"...", to_add.len()),
+            false,
+        );
+        self.worker.send(ApiCommand::BulkAddToList {
+            list_id,
+            list_name,
+            games: to_add,
+        });
+    }
+
+    /// Runs automatically once both local ROM scan and live library sync are ready when
+    /// `config.auto_import_list_id` is configured. Only imports high-confidence,
+    /// platform-verified matches; duplicates/mismatches are left in `Review` for user advice.
+    pub fn maybe_run_auto_import(&mut self) {
+        if self.auto_import_ran_for_scan
+            || self.config.demo_mode
+            || self.conn != ConnectionState::Online
+            || !self.rom_index.ready
+            || self.device_import_in_flight
+        {
+            return;
+        }
+        let target_id = self.config.auto_import_list_id.trim().to_string();
+        if target_id.is_empty() || self.store.list_by_id(&target_id).is_none() {
+            return;
+        }
+        if self.store.payload.scope.as_deref() == Some("read") {
+            return;
+        }
+
+        self.auto_import_ran_for_scan = true;
+        self.refresh_device_entries();
+
+        // 1. Immediately bulk-import all confident matches not yet in the target list
+        let missing_confident: Vec<Game> = self
+            .device_confident_games()
+            .into_iter()
+            .filter(|g| !self.game_is_in_list(&g.key(), &target_id))
+            .collect();
+        if !missing_confident.is_empty() {
+            self.execute_bulk_import_to_list(target_id, missing_confident, true);
+        }
+
+        // 2. Also match up to 35 unmatched ROMs against the IGDB catalog in the background
+        //    (confident matches will auto-import when done; duplicates wait for user review)
+        let has_unmatched = self.device_entries.iter().any(|e| e.is_unmatched());
+        if has_unmatched && !self.device_matching {
+            let prev_sys = self.device_system_idx;
+            self.device_system_idx = 0;
+            self.start_device_catalog_match(35);
+            self.device_system_idx = prev_sys;
+        }
+    }
+
+    fn handle_device_games_button(&mut self, btn: Button) {
+        match btn {
+            Button::B => {
+                self.stop_device_catalog_match();
+                self.stack.pop();
+                return;
+            }
+            Button::L2 | Button::Left => {
+                let total_sys = self.device_buckets.len() + 1;
+                if total_sys > 1 {
+                    self.device_system_idx = (self.device_system_idx + total_sys - 1) % total_sys;
+                    self.device_selected = 0;
+                    self.device_target_scroll_y = 0.0;
+                }
+                return;
+            }
+            Button::R2 | Button::Right => {
+                let total_sys = self.device_buckets.len() + 1;
+                if total_sys > 1 {
+                    self.device_system_idx = (self.device_system_idx + 1) % total_sys;
+                    self.device_selected = 0;
+                    self.device_target_scroll_y = 0.0;
+                }
+                return;
+            }
+            Button::Select => {
+                self.device_filter = self.device_filter.next();
+                self.device_selected = 0;
+                self.device_target_scroll_y = 0.0;
+                return;
+            }
+            Button::Y => {
+                if self.device_matching {
+                    self.stop_device_catalog_match();
+                } else {
+                    self.start_device_catalog_match(50);
+                }
+                return;
+            }
+            Button::Start => {
+                let games = self.device_selected_games();
+                if games.is_empty() {
+                    self.notify(
+                        "No matched games checked — press Y to match or A on a ROM",
+                        false,
+                    );
+                    return;
+                }
+                self.modal = Some(Modal::PickTargetList {
+                    games,
+                    selected: 0,
+                    set_auto_import: true,
+                    auto_import_only: false,
+                });
+                return;
+            }
+            _ => {}
+        }
+
+        let visible = self.device_visible_indices();
+        if visible.is_empty() {
+            return;
+        }
+        self.device_selected = self.device_selected.min(visible.len() - 1);
+
+        match btn {
+            Button::Up => {
+                if self.device_selected > 0 {
+                    self.device_selected -= 1;
+                }
+            }
+            Button::Down => {
+                if self.device_selected + 1 < visible.len() {
+                    self.device_selected += 1;
+                }
+            }
+            Button::L1 => {
+                self.device_selected = self.device_selected.saturating_sub(6);
+            }
+            Button::R1 => {
+                self.device_selected = (self.device_selected + 6).min(visible.len() - 1);
+            }
+            Button::A => {
+                let idx = visible[self.device_selected];
+                let entry = self.device_entries[idx].clone();
+                match entry.status {
+                    DeviceMatchStatus::Confident { .. } => {
+                        self.device_entries[idx].checked = !self.device_entries[idx].checked;
+                    }
+                    DeviceMatchStatus::NeedsReview { .. }
+                    | DeviceMatchStatus::Unmatched
+                    | DeviceMatchStatus::Skipped => {
+                        self.open_rom_match_picker(entry.rom, None);
+                    }
+                }
+            }
+            Button::X => {
+                let idx = visible[self.device_selected];
+                let rom_key = self.device_entries[idx].key.clone();
+                self.modal = Some(Modal::DeviceRomActions {
+                    rom_key,
+                    selected: 0,
+                });
+            }
+            _ => {}
+        }
+
+        let row_h = if self.config.large_text { 58.0 } else { 50.0 };
+        let top = self.device_selected as f32 * row_h;
+        let view_h = 280.0;
+        if top < self.device_target_scroll_y {
+            self.device_target_scroll_y = top;
+        } else if top + row_h > self.device_target_scroll_y + view_h {
+            self.device_target_scroll_y = (top + row_h - view_h).max(0.0);
+        }
     }
 }

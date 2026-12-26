@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub window_scale: u32,
     /// Optional explicit directory for cover art & library cache.
     pub cache_dir: Option<String>,
+    /// Optional list ID to automatically import discovered device ROMs into on sync/rescan.
+    pub auto_import_list_id: String,
 }
 
 impl Default for AppConfig {
@@ -37,6 +39,7 @@ impl Default for AppConfig {
             grid_view: true,
             window_scale: 2,
             cache_dir: None,
+            auto_import_list_id: String::new(),
         }
     }
 }

@@ -1,4 +1,6 @@
-use crate::app::{App, ConnectionState, DiscoverPreset, Modal, Screen, Tab};
+use crate::app::{
+    App, ConnectionState, DeviceFilter, DeviceMatchStatus, DiscoverPreset, Modal, Screen, Tab,
+};
 use crate::gfx::{draw_glow_frame, Canvas, FontKind};
 use crate::model::{Game, ListSort, PadTone};
 use crate::theme::{self, Rgba, BOTTOM_BAR_H, CONTENT_H, CONTENT_Y, SCREEN_H, SCREEN_W, TOP_BAR_H};
@@ -76,6 +78,18 @@ pub fn render_app(app: &mut App, canvas: &mut Canvas) {
                 app.rom_index.best_match(&game).is_some(),
                 media_n,
             );
+        }
+        Screen::DeviceGames => {
+            render_device_games(app, canvas, pulse);
+            canvas.clear_clip();
+            let (_, matched, review, selected) = app.device_counts();
+            let tag = if review > 0 {
+                format!("{selected} sel • {review} review")
+            } else {
+                format!("{selected} sel • {matched} matched")
+            };
+            render_top_bar_subpage(app, canvas, "On Device", &tag);
+            render_bottom_bar_device_games(app, canvas);
         }
     }
 
@@ -247,16 +261,17 @@ fn render_bottom_bar_tabs(canvas: &mut Canvas, tab: Tab) {
     let mut x = 14.0;
     match tab {
         Tab::Home => {
-            x += canvas.draw_button_hint(x, y, "A", "Open") + 14.0;
-            x += canvas.draw_button_hint(x, y, "X", "Manage") + 14.0;
-            x += canvas.draw_button_hint(x, y, "Y", "Search") + 14.0;
-            x += canvas.draw_button_hint(x, y, "L1/R1", "Tabs") + 14.0;
+            x += canvas.draw_button_hint(x, y, "A", "Open") + 12.0;
+            x += canvas.draw_button_hint(x, y, "X", "Manage") + 12.0;
+            x += canvas.draw_button_hint(x, y, "Y", "Search") + 12.0;
+            x += canvas.draw_button_hint(x, y, "SEL", "Device") + 12.0;
             canvas.draw_button_hint(x, y, "START", "Sync");
         }
         Tab::Lists => {
-            x += canvas.draw_button_hint(x, y, "A", "Open") + 14.0;
-            x += canvas.draw_button_hint(x, y, "X", "Manage") + 14.0;
-            x += canvas.draw_button_hint(x, y, "Y", "New List") + 14.0;
+            x += canvas.draw_button_hint(x, y, "A", "Open") + 12.0;
+            x += canvas.draw_button_hint(x, y, "X", "Manage") + 12.0;
+            x += canvas.draw_button_hint(x, y, "Y", "New List") + 12.0;
+            x += canvas.draw_button_hint(x, y, "SEL", "On Device") + 12.0;
             canvas.draw_button_hint(x, y, "START", "Sync");
         }
         Tab::Discover => {
@@ -297,6 +312,39 @@ fn render_bottom_bar_game_detail(canvas: &mut Canvas, playable: bool, media_coun
     x += canvas.draw_button_hint(x, y, "X", "Lists") + 10.0;
     x += canvas.draw_button_hint(x, y, "Y", "Review") + 10.0;
     canvas.draw_button_hint(x, y, "B", "Back");
+}
+
+fn render_bottom_bar_device_games(app: &App, canvas: &mut Canvas) {
+    render_bottom_bar_base(canvas);
+    let y = SCREEN_H as f32 - BOTTOM_BAR_H + 7.0;
+    let visible = app.device_visible_indices();
+    let a_label = visible
+        .get(app.device_selected)
+        .and_then(|&idx| app.device_entries.get(idx))
+        .map(|e| match e.status {
+            DeviceMatchStatus::Confident { .. } => "Check",
+            DeviceMatchStatus::NeedsReview { .. } => "Review",
+            DeviceMatchStatus::Unmatched | DeviceMatchStatus::Skipped => "Lookup",
+        })
+        .unwrap_or("Select");
+    let (_, _, _, sel_count) = app.device_counts();
+    let import_lbl = if sel_count > 0 {
+        format!("Import ({sel_count})")
+    } else {
+        "Import".into()
+    };
+    let mut x = 10.0;
+    x += canvas.draw_button_hint(x, y, "A", a_label) + 9.0;
+    x += canvas.draw_button_hint(x, y, "X", "Menu") + 9.0;
+    x += canvas.draw_button_hint(
+        x,
+        y,
+        "Y",
+        if app.device_matching { "Stop" } else { "Match" },
+    ) + 9.0;
+    x += canvas.draw_button_hint(x, y, "L/R", "Sys") + 9.0;
+    x += canvas.draw_button_hint(x, y, "SEL", "Filter") + 9.0;
+    canvas.draw_button_hint(x, y, "START", &import_lbl);
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +806,14 @@ fn render_lists(app: &mut App, canvas: &mut Canvas, pulse: f32) {
         CONTENT_Y + 34.0,
         &summary,
         theme::MUTED,
+    );
+    canvas.draw_pill(
+        SCREEN_W as f32 - pad - 236.0,
+        CONTENT_Y + 13.0,
+        "SEL  On Device",
+        theme::PLAYING.with_alpha(48),
+        theme::PLAYING,
+        if lg { 12.0 } else { 11.0 },
     );
     canvas.draw_pill(
         SCREEN_W as f32 - pad - 114.0,
@@ -2051,7 +2107,13 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
     );
 
     // Right: Scrollable Settings List
-    let items: [(&str, String, Rgba); 11] = [
+    let auto_list = app.auto_import_list_name().unwrap_or_else(|| "OFF".into());
+    let auto_col = if app.auto_import_list_name().is_some() {
+        theme::FINISHED
+    } else {
+        theme::MUTED
+    };
+    let items: [(&str, String, Rgba); 13] = [
         (
             "Sync Library Now",
             app.store
@@ -2060,6 +2122,12 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
                 .unwrap_or_else(|| "Never".into()),
             theme::FINISHED,
         ),
+        (
+            "Discover Device Games",
+            format!("{} ROMs • Import", app.rom_index.roms.len()),
+            theme::PLAYING,
+        ),
+        ("Auto-Import Device", auto_list, auto_col),
         (
             "Text Size",
             if app.config.large_text {
@@ -2152,7 +2220,7 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
             right_x + 12.0,
             y + (row_h - if lg { 14.0 } else { 12.5 }) * 0.45,
             label,
-            if i == 10 { theme::LOW } else { theme::TEXT },
+            if i == 12 { theme::LOW } else { theme::TEXT },
         );
         let vsz = if lg { 12.0 } else { 11.0 };
         let vw = canvas.measure_text(FontKind::Mono, vsz, val).min(168.0);
@@ -2173,11 +2241,487 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
                 right_w,
                 row_h,
                 10.0,
-                if i == 10 { theme::LOW } else { theme::FOCUS },
+                if i == 12 { theme::LOW } else { theme::FOCUS },
                 pulse,
             );
         } else {
             canvas.stroke_round_rect(right_x, y, right_w, row_h, 10.0, 1.0, theme::LINE);
+        }
+    }
+    canvas.clear_clip();
+}
+
+// ---------------------------------------------------------------------------
+// ON-DEVICE ROM DISCOVERY & IMPORT SCREEN
+// ---------------------------------------------------------------------------
+
+fn render_device_games(app: &mut App, canvas: &mut Canvas, pulse: f32) {
+    let lg = app.config.large_text;
+    let pad = 14.0;
+    let cw = SCREEN_W as f32 - pad * 2.0;
+
+    // 1. System filter pills row + Filter badge on right
+    let strip_y = CONTENT_Y + 8.0;
+    let filter_label = match app.device_filter {
+        DeviceFilter::NeedsReview => {
+            let (_, _, rev, _) = app.device_counts();
+            format!("SEL: Review ({rev})")
+        }
+        other => format!("SEL: {}", other.label()),
+    };
+    let filter_col = match app.device_filter {
+        DeviceFilter::NeedsReview => theme::QUEUED,
+        DeviceFilter::Selected | DeviceFilter::Matched => theme::FINISHED,
+        _ => theme::ACCENT_2,
+    };
+    let fw = canvas.measure_text(FontKind::SemiBold, 11.5, &filter_label) + 18.0;
+    let fx = SCREEN_W as f32 - pad - fw;
+    canvas.fill_round_rect(fx, strip_y, fw, 24.0, 12.0, filter_col.with_alpha(44));
+    canvas.stroke_round_rect(fx, strip_y, fw, 24.0, 12.0, 1.0, filter_col);
+    canvas.draw_text_centered(
+        FontKind::SemiBold,
+        11.5,
+        fx + fw * 0.5,
+        strip_y + 5.5,
+        &filter_label,
+        filter_col,
+    );
+
+    // Horizontal system chips (All + each discovered system bucket)
+    let sys_area_w = (fx - pad - 8.0).max(120.0);
+    canvas.set_clip(pad as i32, strip_y as i32 - 2, sys_area_w as i32, 28);
+    let mut sx = pad;
+    let all_label = format!("All ({})", app.device_entries.len());
+    let total_chips = app.device_buckets.len() + 1;
+    // Keep active chip scrolled into view
+    let start_chip = app.device_system_idx.saturating_sub(2);
+    for chip_idx in start_chip..total_chips {
+        let label = if chip_idx == 0 {
+            all_label.clone()
+        } else {
+            let b = &app.device_buckets[chip_idx - 1];
+            format!("{} ({})", b.label, b.count)
+        };
+        let active = chip_idx == app.device_system_idx;
+        let pw = canvas.measure_text(FontKind::SemiBold, 11.5, &label) + 16.0;
+        if sx + pw > pad + sys_area_w + 40.0 {
+            break;
+        }
+        canvas.fill_round_rect(
+            sx,
+            strip_y,
+            pw,
+            24.0,
+            12.0,
+            if active {
+                theme::PLAYING
+            } else {
+                theme::SURFACE_2
+            },
+        );
+        canvas.draw_text_centered(
+            FontKind::SemiBold,
+            11.5,
+            sx + pw * 0.5,
+            strip_y + 5.5,
+            &label,
+            if active {
+                theme::ON_FILL
+            } else {
+                theme::TEXT_2
+            },
+        );
+        sx += pw + 6.0;
+    }
+    canvas.clear_clip();
+
+    // 2. Status / Progress / Auto-Import bar
+    let bar_y = strip_y + 30.0;
+    let bar_h = 28.0;
+    canvas.fill_round_rect(pad, bar_y, cw, bar_h, 8.0, theme::SURFACE);
+    canvas.stroke_round_rect(pad, bar_y, cw, bar_h, 8.0, 1.0, theme::LINE);
+
+    if app.device_import_in_flight {
+        let frac = if app.device_import_total > 0 {
+            (app.device_import_done as f32 / app.device_import_total as f32).clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
+        canvas.fill_round_rect(
+            pad + 2.0,
+            bar_y + 2.0,
+            (cw - 4.0) * frac.max(0.06),
+            bar_h - 4.0,
+            6.0,
+            theme::FINISHED.with_alpha(64),
+        );
+        let msg = format!(
+            "Importing to \"{}\"… {}/{}",
+            app.device_import_list_name, app.device_import_done, app.device_import_total
+        );
+        canvas.draw_text_ellipsis(
+            FontKind::SemiBold,
+            12.0,
+            pad + 10.0,
+            bar_y + 7.0,
+            cw - 20.0,
+            &msg,
+            theme::FINISHED,
+        );
+    } else if app.device_matching {
+        let frac = if app.device_match_total > 0 {
+            (app.device_match_done as f32 / app.device_match_total as f32).clamp(0.0, 1.0)
+        } else {
+            0.1
+        };
+        canvas.fill_round_rect(
+            pad + 2.0,
+            bar_y + 2.0,
+            (cw - 4.0) * frac.max(0.06),
+            bar_h - 4.0,
+            6.0,
+            theme::PLAYING.with_alpha(58),
+        );
+        let msg = format!(
+            "Matching ROMs (platform-verified)… {}/{}  (Y to stop)",
+            app.device_match_done, app.device_match_total
+        );
+        canvas.draw_text_ellipsis(
+            FontKind::SemiBold,
+            12.0,
+            pad + 10.0,
+            bar_y + 7.0,
+            cw - 20.0,
+            &msg,
+            theme::PLAYING,
+        );
+    } else {
+        let (total_sys, matched_sys, review_sys, sel_total) = app.device_counts();
+        let mut bx = pad + 10.0;
+        let summary = format!("{total_sys} ROMs • {matched_sys} verified");
+        canvas.draw_text(
+            FontKind::SemiBold,
+            12.0,
+            bx,
+            bar_y + 7.0,
+            &summary,
+            theme::TEXT,
+        );
+        bx += canvas.measure_text(FontKind::SemiBold, 12.0, &summary) + 10.0;
+        if review_sys > 0 {
+            let rtxt = format!("? {review_sys} duplicates/review");
+            canvas.draw_pill(
+                bx,
+                bar_y + 4.0,
+                &rtxt,
+                theme::QUEUED.with_alpha(48),
+                theme::QUEUED,
+                10.5,
+            );
+        }
+        if let Some(auto_name) = app.auto_import_list_name() {
+            let atxt = format!("AUTO → {auto_name}");
+            let aw = (canvas.measure_text(FontKind::SemiBold, 10.5, &atxt) + 16.0).min(190.0);
+            let ax = pad + cw - aw - 6.0;
+            canvas.fill_round_rect(
+                ax,
+                bar_y + 4.0,
+                aw,
+                20.0,
+                10.0,
+                theme::FINISHED.with_alpha(44),
+            );
+            canvas.draw_text_ellipsis(
+                FontKind::SemiBold,
+                10.5,
+                ax + 8.0,
+                bar_y + 7.5,
+                aw - 16.0,
+                &atxt,
+                theme::FINISHED,
+            );
+        } else {
+            let hint = format!("START: Add {sel_total} to List");
+            let hw = canvas.measure_text(FontKind::SemiBold, 11.0, &hint);
+            canvas.draw_text(
+                FontKind::SemiBold,
+                11.0,
+                pad + cw - hw - 10.0,
+                bar_y + 7.5,
+                &hint,
+                theme::ACCENT_2,
+            );
+        }
+    }
+
+    // 3. Scrollable ROM rows
+    let list_top = bar_y + bar_h + 8.0;
+    let view_h = (SCREEN_H as f32 - BOTTOM_BAR_H) - list_top - 4.0;
+    canvas.set_clip(0, list_top as i32, SCREEN_W as i32, view_h as i32);
+
+    let visible = app.device_visible_indices();
+    if visible.is_empty() {
+        let msg = if !app.rom_index.ready {
+            "Scanning /storage/roms…"
+        } else if app.device_entries.is_empty() {
+            "No local ROMs found in /storage/roms"
+        } else {
+            "No ROMs match this filter — press SEL to switch filter"
+        };
+        canvas.draw_text_centered(
+            FontKind::Display,
+            16.5,
+            SCREEN_W as f32 * 0.5,
+            list_top + 96.0,
+            msg,
+            theme::MUTED,
+        );
+        canvas.clear_clip();
+        return;
+    }
+
+    let auto_list_id = app.config.auto_import_list_id.clone();
+    let row_h = if lg { 54.0 } else { 46.0 };
+    let gap = 4.0;
+    let step = row_h + gap;
+
+    for (vis_idx, &entry_idx) in visible.iter().enumerate() {
+        let y = list_top + vis_idx as f32 * step - app.device_scroll_y;
+        if y + row_h < list_top - 8.0 || y > list_top + view_h + 8.0 {
+            continue;
+        }
+        let focused = vis_idx == app.device_selected;
+        let entry = app.device_entries[entry_idx].clone();
+
+        let (accent, badge_text, badge_bg, badge_fg) = match &entry.status {
+            DeviceMatchStatus::Confident {
+                game,
+                user_verified,
+                from_library,
+                ..
+            } => {
+                let in_auto =
+                    !auto_list_id.is_empty() && app.game_is_in_list(&game.key(), &auto_list_id);
+                if in_auto {
+                    (
+                        theme::FINISHED,
+                        "IN LIST".to_string(),
+                        theme::FINISHED.with_alpha(44),
+                        theme::FINISHED,
+                    )
+                } else if *user_verified {
+                    (
+                        theme::FINISHED,
+                        "VERIFIED".to_string(),
+                        theme::FINISHED.with_alpha(44),
+                        theme::FINISHED,
+                    )
+                } else if *from_library {
+                    (
+                        theme::OWNED,
+                        "LIBRARY".to_string(),
+                        theme::OWNED.with_alpha(44),
+                        theme::OWNED,
+                    )
+                } else {
+                    (
+                        theme::PLAYING,
+                        "MATCHED".to_string(),
+                        theme::PLAYING.with_alpha(44),
+                        theme::PLAYING,
+                    )
+                }
+            }
+            DeviceMatchStatus::NeedsReview { .. } => (
+                theme::QUEUED,
+                "? REVIEW".to_string(),
+                theme::QUEUED.with_alpha(54),
+                theme::QUEUED,
+            ),
+            DeviceMatchStatus::Skipped => (
+                theme::MUTED,
+                "SKIPPED".to_string(),
+                theme::SURFACE_2,
+                theme::MUTED,
+            ),
+            DeviceMatchStatus::Unmatched => (
+                theme::LINE_2,
+                "UNMATCHED".to_string(),
+                theme::SURFACE_2,
+                theme::MUTED,
+            ),
+        };
+
+        canvas.fill_round_rect(
+            pad,
+            y,
+            cw,
+            row_h,
+            10.0,
+            if focused {
+                theme::SURFACE_2
+            } else {
+                theme::SURFACE
+            },
+        );
+
+        // Checkbox / status square on left
+        let cb_x = pad + 10.0;
+        let cb_y = y + (row_h - 22.0) * 0.5;
+        match &entry.status {
+            DeviceMatchStatus::Confident { .. } => {
+                if entry.checked {
+                    canvas.fill_round_rect(cb_x, cb_y, 22.0, 22.0, 6.0, theme::FINISHED);
+                    canvas.draw_text_centered(
+                        FontKind::Display,
+                        13.0,
+                        cb_x + 11.0,
+                        cb_y + 3.5,
+                        "✓",
+                        theme::ON_FILL,
+                    );
+                } else {
+                    canvas.stroke_round_rect(cb_x, cb_y, 22.0, 22.0, 6.0, 1.5, theme::LINE_2);
+                }
+            }
+            DeviceMatchStatus::NeedsReview { .. } => {
+                canvas.fill_round_rect(cb_x, cb_y, 22.0, 22.0, 6.0, theme::QUEUED);
+                canvas.draw_text_centered(
+                    FontKind::Display,
+                    13.5,
+                    cb_x + 11.0,
+                    cb_y + 3.0,
+                    "?",
+                    theme::ON_FILL,
+                );
+            }
+            DeviceMatchStatus::Skipped => {
+                canvas.fill_round_rect(cb_x, cb_y, 22.0, 22.0, 6.0, theme::SURFACE_2);
+                canvas.draw_text_centered(
+                    FontKind::Display,
+                    13.0,
+                    cb_x + 11.0,
+                    cb_y + 3.0,
+                    "—",
+                    theme::MUTED,
+                );
+            }
+            DeviceMatchStatus::Unmatched => {
+                canvas.stroke_round_rect(cb_x, cb_y, 22.0, 22.0, 6.0, 1.2, theme::LINE);
+                canvas.fill_circle(cb_x + 11.0, cb_y + 11.0, 3.0, theme::MUTED);
+            }
+        }
+
+        // Mini cover (if matched or review has top candidate)
+        let cover_x = cb_x + 30.0;
+        let preview_game = match &entry.status {
+            DeviceMatchStatus::Confident { game, .. } => Some(game.as_ref()),
+            DeviceMatchStatus::NeedsReview { candidates, .. } => {
+                candidates.first().map(|c| &c.game)
+            }
+            _ => None,
+        };
+        let tx = if let Some(g) = preview_game {
+            draw_mini_cover(
+                app,
+                canvas,
+                g,
+                cover_x as i32,
+                (y + (row_h - 42.0) * 0.5) as i32,
+            );
+            cover_x + 42.0
+        } else {
+            cover_x
+        };
+
+        // System pill
+        let sys_w = canvas.draw_pill(
+            tx,
+            y + 7.0,
+            &entry.rom.system_label,
+            theme::BG_RAISED,
+            theme::PLAYING,
+            10.5,
+        );
+
+        // Right status badge
+        let bw = canvas.measure_text(FontKind::SemiBold, 10.0, &badge_text) + 14.0;
+        let bx = pad + cw - bw - 10.0;
+        canvas.fill_round_rect(bx, y + (row_h - 20.0) * 0.5, bw, 20.0, 10.0, badge_bg);
+        canvas.draw_text_centered(
+            FontKind::SemiBold,
+            10.0,
+            bx + bw * 0.5,
+            y + (row_h - 20.0) * 0.5 + 4.5,
+            &badge_text,
+            badge_fg,
+        );
+
+        let title_x = tx + sys_w + 8.0;
+        let title_max = (bx - title_x - 8.0).max(80.0);
+        let top_title = match &entry.status {
+            DeviceMatchStatus::Confident { game, .. } => game.name.as_str(),
+            _ => entry.rom.display_name.as_str(),
+        };
+        canvas.draw_text_ellipsis(
+            FontKind::SemiBold,
+            if lg { 14.5 } else { 13.0 },
+            title_x,
+            y + 7.0,
+            title_max,
+            top_title,
+            theme::TEXT,
+        );
+
+        // Subtitle line
+        let sub_max = (bx - tx - 10.0).max(100.0);
+        let (sub_text, sub_col) = match &entry.status {
+            DeviceMatchStatus::Confident {
+                game,
+                platform_matched,
+                ..
+            } => {
+                let yr = game
+                    .release_year()
+                    .map(|y| format!(" ({y})"))
+                    .unwrap_or_default();
+                let plat_ok = if *platform_matched {
+                    format!("✓ {}", entry.rom.system_label)
+                } else {
+                    "Verified".into()
+                };
+                (
+                    format!("{plat_ok}{yr} • {}", entry.rom.filename),
+                    theme::MUTED,
+                )
+            }
+            DeviceMatchStatus::NeedsReview { reason, .. } => (
+                format!("Advice needed: {reason} — press A to choose"),
+                theme::QUEUED,
+            ),
+            DeviceMatchStatus::Skipped => (
+                format!("{} — press A to match manually", entry.rom.filename),
+                theme::FAINT,
+            ),
+            DeviceMatchStatus::Unmatched => (
+                format!("{} — press A to look up", entry.rom.filename),
+                theme::MUTED,
+            ),
+        };
+        canvas.draw_text_ellipsis(
+            FontKind::Regular,
+            if lg { 11.5 } else { 10.5 },
+            tx,
+            y + row_h - if lg { 20.0 } else { 18.0 },
+            sub_max,
+            &sub_text,
+            sub_col,
+        );
+
+        if focused {
+            draw_glow_frame(canvas, pad, y, cw, row_h, 10.0, accent, pulse);
+        } else {
+            canvas.stroke_round_rect(pad, y, cw, row_h, 10.0, 1.0, theme::LINE);
         }
     }
     canvas.clear_clip();
@@ -3252,6 +3796,547 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
             fx += canvas.draw_button_hint(fx, fy, "L/R", "Prev / Next") + 16.0;
             fx += canvas.draw_button_hint(fx, fy, "L1/R1", "Cycle") + 16.0;
             canvas.draw_button_hint(fx, fy, "B", "Close");
+        }
+        Modal::PickTargetList {
+            games,
+            selected,
+            set_auto_import,
+            auto_import_only,
+        } => {
+            canvas.fill_rect(
+                0.0,
+                0.0,
+                SCREEN_W as f32,
+                SCREEN_H as f32,
+                Rgba::rgba(6, 6, 12, 212),
+            );
+            let lists = app.ordered_target_lists();
+            let total = lists.len() + 2;
+            let visible_rows = total.clamp(4, 7);
+            let mw = 510.0;
+            let mh = 76.0 + visible_rows as f32 * 44.0 + 36.0;
+            let mx = (SCREEN_W as f32 - mw) * 0.5;
+            let my = (SCREEN_H as f32 - mh) * 0.5;
+
+            canvas.fill_round_rect(mx, my, mw, mh, 16.0, theme::BG_RAISED);
+            canvas.stroke_round_rect(mx, my, mw, mh, 16.0, 1.5, theme::PLAYING);
+
+            let title = if *auto_import_only {
+                "Auto-Import Device Games".to_string()
+            } else {
+                format!("Import {} Device Games to List", games.len())
+            };
+            canvas.draw_text_ellipsis(
+                FontKind::Display,
+                17.5,
+                mx + 18.0,
+                my + 14.0,
+                mw - 36.0,
+                &title,
+                theme::TEXT,
+            );
+            let sub = if *auto_import_only {
+                "Verified ROMs on your SD card will sync automatically to this list"
+            } else {
+                "Only platform-verified matches are imported • duplicates ask you first"
+            };
+            canvas.draw_text_ellipsis(
+                FontKind::Regular,
+                11.5,
+                mx + 18.0,
+                my + 39.0,
+                mw - 36.0,
+                sub,
+                theme::MUTED,
+            );
+
+            let ry0 = my + 64.0;
+            let start = selected.saturating_sub(visible_rows - 1);
+            for slot in 0..visible_rows {
+                let idx = start + slot;
+                if idx >= total {
+                    break;
+                }
+                let y = ry0 + slot as f32 * 44.0;
+                let focused = idx == *selected;
+                canvas.fill_round_rect(
+                    mx + 14.0,
+                    y,
+                    mw - 28.0,
+                    38.0,
+                    10.0,
+                    if focused {
+                        theme::SURFACE_2
+                    } else {
+                        theme::SURFACE
+                    },
+                );
+
+                let border_col = if *auto_import_only && idx == 0 {
+                    canvas.draw_text(
+                        FontKind::SemiBold,
+                        13.5,
+                        mx + 26.0,
+                        y + 10.0,
+                        "Turn Auto-Import OFF",
+                        theme::LOW,
+                    );
+                    if app.config.auto_import_list_id.is_empty() {
+                        canvas.draw_pill(
+                            mx + mw - 88.0,
+                            y + 9.0,
+                            "ACTIVE",
+                            theme::LOW.with_alpha(44),
+                            theme::LOW,
+                            10.0,
+                        );
+                    }
+                    theme::LOW
+                } else if (*auto_import_only && idx == 1) || (!*auto_import_only && idx == 0) {
+                    canvas.draw_text(
+                        FontKind::SemiBold,
+                        13.5,
+                        mx + 26.0,
+                        y + 10.0,
+                        "+ Create New List & Import…",
+                        theme::FINISHED,
+                    );
+                    theme::FINISHED
+                } else if !*auto_import_only && idx == 1 {
+                    canvas.draw_text(
+                        FontKind::SemiBold,
+                        13.0,
+                        mx + 26.0,
+                        y + 10.5,
+                        "Auto-Import Future ROMs to Chosen List",
+                        theme::TEXT,
+                    );
+                    let pill_txt = if *set_auto_import { "ON" } else { "OFF" };
+                    let pcol = if *set_auto_import {
+                        theme::FINISHED
+                    } else {
+                        theme::MUTED
+                    };
+                    canvas.draw_pill(
+                        mx + mw - 72.0,
+                        y + 9.0,
+                        pill_txt,
+                        pcol.with_alpha(46),
+                        pcol,
+                        11.0,
+                    );
+                    theme::PLAYING
+                } else {
+                    let (lid, lname) = &lists[idx - 2];
+                    let accent = app
+                        .store
+                        .list_by_id(lid)
+                        .and_then(|l| l.pad_tone().map(theme::pad_color))
+                        .unwrap_or_else(|| theme::custom_list_color(lname));
+                    canvas.fill_round_rect(mx + 20.0, y + 7.0, 4.0, 24.0, 2.0, accent);
+                    canvas.draw_text_ellipsis(
+                        FontKind::SemiBold,
+                        13.5,
+                        mx + 32.0,
+                        y + 10.0,
+                        mw - 190.0,
+                        lname,
+                        theme::TEXT,
+                    );
+                    let new_count = games
+                        .iter()
+                        .filter(|g| !app.game_is_in_list(&g.key(), lid))
+                        .count();
+                    let is_auto = app.config.auto_import_list_id == *lid;
+                    let right_txt = if is_auto {
+                        format!("AUTO • +{new_count} new")
+                    } else {
+                        format!("+{new_count} new")
+                    };
+                    let rw = canvas.measure_text(FontKind::Mono, 11.0, &right_txt);
+                    canvas.draw_text(
+                        FontKind::Mono,
+                        11.0,
+                        mx + mw - rw - 24.0,
+                        y + 12.0,
+                        &right_txt,
+                        if is_auto {
+                            theme::FINISHED
+                        } else {
+                            theme::ACCENT_2
+                        },
+                    );
+                    accent
+                };
+
+                if focused {
+                    draw_glow_frame(
+                        canvas,
+                        mx + 14.0,
+                        y,
+                        mw - 28.0,
+                        38.0,
+                        10.0,
+                        border_col,
+                        pulse,
+                    );
+                } else {
+                    canvas.stroke_round_rect(mx + 14.0, y, mw - 28.0, 38.0, 10.0, 1.0, theme::LINE);
+                }
+            }
+
+            let fy = my + mh - 28.0;
+            let mut fx = mx + 18.0;
+            fx += canvas.draw_button_hint(fx, fy, "A", "Select") + 14.0;
+            canvas.draw_button_hint(fx, fy, "B", "Cancel");
+        }
+        Modal::DeviceRomActions { rom_key, selected } => {
+            canvas.fill_rect(
+                0.0,
+                0.0,
+                SCREEN_W as f32,
+                SCREEN_H as f32,
+                Rgba::rgba(6, 6, 12, 200),
+            );
+            let entry = app
+                .device_entries
+                .iter()
+                .find(|e| e.key == *rom_key)
+                .cloned();
+            let has_match = entry.as_ref().and_then(|e| e.matched_game()).is_some();
+            let title = entry
+                .as_ref()
+                .map(|e| e.rom.display_name.clone())
+                .unwrap_or_else(|| "Device ROM".into());
+            let actions = [
+                if has_match {
+                    "View Game Details"
+                } else {
+                    "Look Up in Catalog"
+                },
+                "Pick / Change Catalog Match",
+                "Launch ROM on ROCKNIX",
+                "Select All Verified (This View)",
+                "Deselect All (This View)",
+                "Rescan /storage/roms",
+            ];
+            let mw = 390.0;
+            let mh = 62.0 + actions.len() as f32 * 42.0 + 34.0;
+            let mx = (SCREEN_W as f32 - mw) * 0.5;
+            let my = (SCREEN_H as f32 - mh) * 0.5;
+            canvas.fill_round_rect(mx, my, mw, mh, 16.0, theme::BG_RAISED);
+            canvas.stroke_round_rect(mx, my, mw, mh, 16.0, 1.5, theme::ACCENT);
+            canvas.draw_text_ellipsis(
+                FontKind::Display,
+                16.5,
+                mx + 18.0,
+                my + 16.0,
+                mw - 36.0,
+                &title,
+                theme::TEXT,
+            );
+
+            for (i, label) in actions.iter().enumerate() {
+                let y = my + 54.0 + i as f32 * 42.0;
+                let focused = i == *selected;
+                canvas.fill_round_rect(
+                    mx + 14.0,
+                    y,
+                    mw - 28.0,
+                    36.0,
+                    9.0,
+                    if focused {
+                        theme::SURFACE_2
+                    } else {
+                        theme::SURFACE
+                    },
+                );
+                canvas.draw_text(
+                    FontKind::SemiBold,
+                    13.0,
+                    mx + 26.0,
+                    y + 9.5,
+                    label,
+                    if i == 2 { theme::FINISHED } else { theme::TEXT },
+                );
+                if focused {
+                    draw_glow_frame(
+                        canvas,
+                        mx + 14.0,
+                        y,
+                        mw - 28.0,
+                        36.0,
+                        9.0,
+                        theme::FOCUS,
+                        pulse,
+                    );
+                } else {
+                    canvas.stroke_round_rect(mx + 14.0, y, mw - 28.0, 36.0, 9.0, 1.0, theme::LINE);
+                }
+            }
+            let fy = my + mh - 28.0;
+            let mut fx = mx + 18.0;
+            fx += canvas.draw_button_hint(fx, fy, "A", "Confirm") + 14.0;
+            canvas.draw_button_hint(fx, fy, "B", "Close");
+        }
+        Modal::RomMatchPicker {
+            rom,
+            reason,
+            candidates,
+            loading,
+            selected,
+            custom_query,
+            ..
+        } => {
+            canvas.fill_rect(
+                0.0,
+                0.0,
+                SCREEN_W as f32,
+                SCREEN_H as f32,
+                Rgba::rgba(6, 6, 12, 220),
+            );
+            let mw = 584.0;
+            let total = candidates.len() + 2;
+            let rows = if *loading { 3 } else { total.clamp(3, 6) };
+            let row_h = 54.0;
+            let mh = 82.0 + rows as f32 * row_h + 34.0;
+            let mx = (SCREEN_W as f32 - mw) * 0.5;
+            let my = (SCREEN_H as f32 - mh) * 0.5;
+
+            canvas.fill_round_rect(mx, my, mw, mh, 16.0, theme::BG_RAISED);
+            canvas.stroke_round_rect(mx, my, mw, mh, 16.0, 1.5, theme::QUEUED);
+
+            let sys_w = canvas.draw_pill(
+                mx + 16.0,
+                my + 15.0,
+                &rom.system_label,
+                theme::PLAYING,
+                theme::ON_FILL,
+                11.0,
+            );
+            canvas.draw_text_ellipsis(
+                FontKind::Display,
+                16.5,
+                mx + 16.0 + sys_w + 10.0,
+                my + 13.0,
+                mw - sys_w - 44.0,
+                &rom.display_name,
+                theme::TEXT,
+            );
+            let sub = if let Some(q) = custom_query {
+                format!(
+                    "Catalog search \"{q}\" • choose the exact {} game",
+                    rom.system_label
+                )
+            } else {
+                format!("{reason} • {}", rom.filename)
+            };
+            canvas.draw_text_ellipsis(
+                FontKind::SemiBold,
+                11.5,
+                mx + 16.0,
+                my + 42.0,
+                mw - 32.0,
+                &sub,
+                theme::QUEUED,
+            );
+
+            let ry0 = my + 68.0;
+            if *loading {
+                canvas.draw_text_centered(
+                    FontKind::Display,
+                    15.5,
+                    mx + mw * 0.5,
+                    ry0 + 54.0,
+                    "Checking Game List catalog for platform matches…",
+                    theme::PLAYING,
+                );
+            } else {
+                let start = selected.saturating_sub(rows - 1);
+                for slot in 0..rows {
+                    let idx = start + slot;
+                    if idx >= total {
+                        break;
+                    }
+                    let y = ry0 + slot as f32 * row_h;
+                    let focused = idx == *selected;
+                    canvas.fill_round_rect(
+                        mx + 14.0,
+                        y,
+                        mw - 28.0,
+                        48.0,
+                        10.0,
+                        if focused {
+                            theme::SURFACE_2
+                        } else {
+                            theme::SURFACE
+                        },
+                    );
+
+                    if idx < candidates.len() {
+                        let cand = &candidates[idx];
+                        draw_mini_cover(
+                            app,
+                            canvas,
+                            &cand.game,
+                            (mx + 22.0) as i32,
+                            (y + 3.0) as i32,
+                        );
+                        let tx = mx + 64.0;
+                        let yr = cand
+                            .game
+                            .release_year()
+                            .map(|y| format!(" ({y})"))
+                            .unwrap_or_default();
+                        let title = format!("{}{yr}", cand.game.name);
+
+                        let (plat_badge, plat_bg, plat_fg) = if cand.platform_matched {
+                            (
+                                format!("✓ {}", rom.system_label),
+                                theme::FINISHED.with_alpha(48),
+                                theme::FINISHED,
+                            )
+                        } else {
+                            ("! DIFF PLAT".into(), theme::LOW.with_alpha(52), theme::LOW)
+                        };
+                        let bw = canvas.measure_text(FontKind::SemiBold, 10.5, &plat_badge) + 14.0;
+                        let bx = mx + mw - bw - 22.0;
+                        canvas.fill_round_rect(bx, y + 7.0, bw, 20.0, 10.0, plat_bg);
+                        canvas.draw_text_centered(
+                            FontKind::SemiBold,
+                            10.5,
+                            bx + bw * 0.5,
+                            y + 11.0,
+                            &plat_badge,
+                            plat_fg,
+                        );
+
+                        canvas.draw_text_ellipsis(
+                            FontKind::SemiBold,
+                            13.5,
+                            tx,
+                            y + 7.0,
+                            (bx - tx - 8.0).max(100.0),
+                            &title,
+                            theme::TEXT,
+                        );
+
+                        let plats_str = if cand.game.platforms.is_empty() {
+                            "Unknown platform".into()
+                        } else {
+                            cand.game.platforms.join(", ")
+                        };
+                        canvas.draw_text_ellipsis(
+                            FontKind::Regular,
+                            11.0,
+                            tx,
+                            y + 27.0,
+                            mw - 92.0,
+                            &plats_str,
+                            if cand.platform_matched {
+                                theme::TEXT_2
+                            } else {
+                                theme::QUEUED
+                            },
+                        );
+
+                        if focused {
+                            draw_glow_frame(
+                                canvas,
+                                mx + 14.0,
+                                y,
+                                mw - 28.0,
+                                48.0,
+                                10.0,
+                                if cand.platform_matched {
+                                    theme::FINISHED
+                                } else {
+                                    theme::QUEUED
+                                },
+                                pulse,
+                            );
+                        } else {
+                            canvas.stroke_round_rect(
+                                mx + 14.0,
+                                y,
+                                mw - 28.0,
+                                48.0,
+                                10.0,
+                                1.0,
+                                theme::LINE,
+                            );
+                        }
+                    } else if idx == candidates.len() {
+                        canvas.draw_text(
+                            FontKind::SemiBold,
+                            13.5,
+                            mx + 28.0,
+                            y + 15.0,
+                            "Search Game List Catalog Manually (Y)…",
+                            theme::ACCENT_2,
+                        );
+                        if focused {
+                            draw_glow_frame(
+                                canvas,
+                                mx + 14.0,
+                                y,
+                                mw - 28.0,
+                                48.0,
+                                10.0,
+                                theme::FOCUS,
+                                pulse,
+                            );
+                        } else {
+                            canvas.stroke_round_rect(
+                                mx + 14.0,
+                                y,
+                                mw - 28.0,
+                                48.0,
+                                10.0,
+                                1.0,
+                                theme::LINE,
+                            );
+                        }
+                    } else {
+                        canvas.draw_text(
+                            FontKind::SemiBold,
+                            13.5,
+                            mx + 28.0,
+                            y + 15.0,
+                            "Skip This ROM (Don't Import)",
+                            theme::MUTED,
+                        );
+                        if focused {
+                            draw_glow_frame(
+                                canvas,
+                                mx + 14.0,
+                                y,
+                                mw - 28.0,
+                                48.0,
+                                10.0,
+                                theme::LOW,
+                                pulse,
+                            );
+                        } else {
+                            canvas.stroke_round_rect(
+                                mx + 14.0,
+                                y,
+                                mw - 28.0,
+                                48.0,
+                                10.0,
+                                1.0,
+                                theme::LINE,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let fy = my + mh - 28.0;
+            let mut fx = mx + 18.0;
+            fx += canvas.draw_button_hint(fx, fy, "A", "Confirm") + 14.0;
+            fx += canvas.draw_button_hint(fx, fy, "Y", "Manual Search") + 14.0;
+            canvas.draw_button_hint(fx, fy, "B", "Cancel");
         }
     }
 }

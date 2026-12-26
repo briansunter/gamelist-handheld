@@ -37,6 +37,41 @@ pub struct RomMatch {
     pub score: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemBucket {
+    pub system: String,
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CandidateMatch {
+    pub game: Game,
+    pub title_score: i32,
+    pub total_score: i32,
+    pub platform_matched: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchAssessment {
+    /// Unique, high-confidence title & platform match safe for auto-selection / auto-import.
+    Confident(Box<CandidateMatch>),
+    /// Duplicate candidates, platform mismatch, or fuzzy title match — ask user to choose!
+    NeedsReview {
+        reason: String,
+        candidates: Vec<CandidateMatch>,
+    },
+    /// No plausible match found.
+    None,
+}
+
+impl LocalRom {
+    /// Stable key grouping multi-disc / multi-region copies of the same ROM on a system.
+    pub fn dedup_key(&self) -> String {
+        format!("{}:{}", self.system, self.norm_name)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RomIndex {
     pub systems_scanned: usize,
@@ -178,6 +213,277 @@ impl RomIndex {
             .map(|(_, r)| r.clone())
             .collect()
     }
+
+    /// Returns one representative ROM per `(system, normalized title)` — collapsing
+    /// multi-region and multi-disc duplicates cleanly for device discovery.
+    pub fn unique_roms(&self) -> Vec<LocalRom> {
+        let mut best: HashMap<String, &LocalRom> = HashMap::new();
+        for rom in &self.roms {
+            let key = rom.dedup_key();
+            match best.get(&key) {
+                None => {
+                    best.insert(key, rom);
+                }
+                Some(prev) => {
+                    let better = (
+                        rom.is_preferred_region,
+                        std::cmp::Reverse(rom.filename.len()),
+                        std::cmp::Reverse(rom.filename.as_str()),
+                    ) > (
+                        prev.is_preferred_region,
+                        std::cmp::Reverse(prev.filename.len()),
+                        std::cmp::Reverse(prev.filename.as_str()),
+                    );
+                    if better {
+                        best.insert(key, rom);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<LocalRom> = best.into_values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.system_label.cmp(&b.system_label))
+        });
+        out
+    }
+
+    /// Counts deduplicated ROMs per system, ordered by count descending.
+    pub fn system_buckets(&self) -> Vec<SystemBucket> {
+        let unique = self.unique_roms();
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+        for rom in &unique {
+            let entry = counts
+                .entry(rom.system.clone())
+                .or_insert_with(|| (rom.system_label.clone(), 0));
+            entry.1 += 1;
+        }
+        let mut buckets: Vec<SystemBucket> = counts
+            .into_iter()
+            .map(|(system, (label, count))| SystemBucket {
+                system,
+                label,
+                count,
+            })
+            .collect();
+        buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        buckets
+    }
+}
+
+/// Maps a ROCKNIX system folder name to IGDB platform filter names for `/api/games/search`.
+pub fn igdb_platforms_for_system(system: &str) -> Vec<String> {
+    let list: &[&str] = match system.to_ascii_lowercase().as_str() {
+        "gba" => &["Game Boy Advance"],
+        "gbc" => &["Game Boy Color"],
+        "gb" => &["Game Boy"],
+        "snes" | "sfc" => &["Super Nintendo Entertainment System", "Super Famicom"],
+        "nes" | "fc" => &["Nintendo Entertainment System", "Family Computer"],
+        "nds" => &["Nintendo DS"],
+        "n64" => &["Nintendo 64"],
+        "psx" | "ps" => &["PlayStation"],
+        "psp" => &["PlayStation Portable"],
+        "megadrive" | "genesis" | "md" => &["Sega Mega Drive/Genesis"],
+        "segacd" | "mdcd" => &["Sega CD"],
+        "mastersystem" | "sms" => &["Sega Master System/Mark III"],
+        "gamegear" | "gg" => &["Sega Game Gear"],
+        "pcengine" | "pce" => &["TurboGrafx-16/PC Engine"],
+        "saturn" => &["Sega Saturn"],
+        "dreamcast" => &["Dreamcast"],
+        "neogeo" => &["Neo Geo AES", "Neo Geo MVS", "Arcade"],
+        "ngpc" => &["Neo Geo Pocket Color"],
+        "ngp" => &["Neo Geo Pocket"],
+        "wonderswan" | "ws" => &["WonderSwan"],
+        "wonderswancolor" => &["WonderSwan Color"],
+        "arcade" | "mame" | "fbneo" => &["Arcade"],
+        _ => &[],
+    };
+    list.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Scores how well a `Game` from Game List / IGDB matches a discovered `LocalRom`.
+pub fn evaluate_rom_candidate(rom: &LocalRom, game: &Game) -> Option<CandidateMatch> {
+    if rom.norm_name.is_empty() || game.name.trim().is_empty() {
+        return None;
+    }
+    let g_norm = normalize_title(&game.name);
+    if g_norm.is_empty() {
+        return None;
+    }
+    let g_tokens = tokenize(&g_norm);
+    let title_score = score_title_match(&rom.norm_name, &rom.tokens, &g_norm, &g_tokens);
+    if title_score < 58 {
+        return None;
+    }
+    let expects_platform = !igdb_platforms_for_system(&rom.system).is_empty();
+    let target_systems = game_platform_systems(game);
+    let platform_matched = if expects_platform {
+        target_systems.contains(&rom.system)
+    } else {
+        true
+    };
+    let total_score = if !expects_platform {
+        title_score
+    } else if platform_matched {
+        title_score + 18
+    } else {
+        (title_score - 24).max(1)
+    };
+    Some(CandidateMatch {
+        game: game.clone(),
+        title_score,
+        total_score,
+        platform_matched,
+    })
+}
+
+/// Ranks catalog search candidates for a `LocalRom`, prioritizing exact platform + title matches.
+pub fn rank_candidates_for_rom(rom: &LocalRom, candidates: &[Game]) -> Vec<CandidateMatch> {
+    let mut scored: Vec<CandidateMatch> = candidates
+        .iter()
+        .filter_map(|g| evaluate_rom_candidate(rom, g))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.platform_matched
+            .cmp(&a.platform_matched)
+            .then_with(|| b.total_score.cmp(&a.total_score))
+            .then_with(|| b.title_score.cmp(&a.title_score))
+            .then_with(|| {
+                let ra = a.game.critic_rating.or(a.game.user_rating).unwrap_or(0.0);
+                let rb = b.game.critic_rating.or(b.game.user_rating).unwrap_or(0.0);
+                rb.total_cmp(&ra)
+            })
+            .then_with(|| a.game.name.len().cmp(&b.game.name.len()))
+    });
+    // Deduplicate by GameKey
+    let mut seen = HashSet::new();
+    scored.retain(|c| seen.insert(c.game.key()));
+    scored
+}
+
+/// Strictly assesses whether a ROM has a unique, platform-verified match or needs user advice
+/// (duplicate titles on the same platform, wrong platform, or fuzzy title match).
+pub fn assess_rom_candidates(rom: &LocalRom, candidates: &[Game]) -> MatchAssessment {
+    let mut ranked = rank_candidates_for_rom(rom, candidates);
+    ranked.truncate(6);
+    let Some(top) = ranked.first().cloned() else {
+        return MatchAssessment::None;
+    };
+
+    let expects_platform = !igdb_platforms_for_system(&rom.system).is_empty();
+
+    // 1. Platform mismatch: never auto-accept a game from the wrong console/handheld!
+    if expects_platform && !top.platform_matched {
+        return MatchAssessment::NeedsReview {
+            reason: format!("Platform mismatch (not {})", rom.system_label),
+            candidates: ranked,
+        };
+    }
+
+    // 2. Duplicate / ambiguous check: if another candidate on the same platform is close or also
+    //    a strong title match, ask the user instead of guessing!
+    if let Some(second) = ranked.get(1) {
+        let both_match_platform =
+            !expects_platform || (top.platform_matched && second.platform_matched);
+        let duplicate_close = both_match_platform
+            && (second.title_score >= 88
+                || (top.total_score - second.total_score) < 12
+                || (top.title_score - second.title_score) < 10);
+        if duplicate_close {
+            let dup_count = ranked
+                .iter()
+                .filter(|c| {
+                    (!expects_platform || c.platform_matched)
+                        && (c.title_score >= 82 || top.total_score - c.total_score < 14)
+                })
+                .count()
+                .max(2);
+            return MatchAssessment::NeedsReview {
+                reason: format!("{dup_count} similar {} matches", rom.system_label),
+                candidates: ranked,
+            };
+        }
+    }
+
+    // 3. Fuzzy title check: only auto-accept high-confidence title matches (>= 90).
+    if top.title_score < 90 {
+        return MatchAssessment::NeedsReview {
+            reason: format!("Fuzzy title match ({}%)", top.title_score),
+            candidates: ranked,
+        };
+    }
+
+    MatchAssessment::Confident(Box::new(top))
+}
+
+/// Fast inverted-index reverse match: resolves all discovered `roms` against games
+/// already present in the user's Game List library (instant, zero network calls),
+/// checking platform accuracy and flagging duplicates for user review.
+pub fn match_roms_against_library(
+    roms: &[LocalRom],
+    library_games: &[&Game],
+) -> HashMap<String, MatchAssessment> {
+    if roms.is_empty() || library_games.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut norm_games: Vec<(String, Vec<String>)> = Vec::with_capacity(library_games.len());
+    let mut by_exact: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_token: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (idx, game) in library_games.iter().enumerate() {
+        let g_norm = normalize_title(&game.name);
+        let g_toks = tokenize(&g_norm);
+        if !g_norm.is_empty() {
+            by_exact.entry(g_norm.clone()).or_default().push(idx);
+        }
+        let mut seen = HashSet::new();
+        for tok in &g_toks {
+            if tok.len() >= 2 && seen.insert(tok.clone()) {
+                by_token.entry(tok.clone()).or_default().push(idx);
+            }
+        }
+        norm_games.push((g_norm, g_toks));
+    }
+
+    let mut matched: HashMap<String, MatchAssessment> = HashMap::new();
+    for rom in roms {
+        if rom.norm_name.is_empty() || rom.tokens.is_empty() {
+            continue;
+        }
+        let mut candidates: HashSet<usize> = HashSet::new();
+        if let Some(exact) = by_exact.get(&rom.norm_name) {
+            candidates.extend(exact.iter().copied());
+        }
+        for tok in &rom.tokens {
+            if is_stop_word(tok) && rom.tokens.len() > 1 {
+                continue;
+            }
+            if let Some(list) = by_token.get(tok) {
+                if list.len() <= 500 {
+                    candidates.extend(list.iter().copied());
+                }
+            }
+        }
+
+        let mut cand_games: Vec<Game> = Vec::new();
+        for idx in candidates {
+            let (ref g_norm, ref g_toks) = norm_games[idx];
+            if score_title_match(&rom.norm_name, &rom.tokens, g_norm, g_toks) >= 70 {
+                cand_games.push(library_games[idx].clone());
+            }
+        }
+        if cand_games.is_empty() {
+            continue;
+        }
+        let assessment = assess_rom_candidates(rom, &cand_games);
+        if !matches!(assessment, MatchAssessment::None) {
+            matched.insert(rom.dedup_key(), assessment);
+        }
+    }
+    matched
 }
 
 /// Writes the ROCKNIX handoff script so `GameList.sh` launches the game after SDL2 exits cleanly.
@@ -565,7 +871,10 @@ fn game_platform_systems(game: &Game) -> HashSet<String> {
         {
             set.insert("snes".into());
             set.insert("sfc".into());
-        } else if p.contains("nintendo entertainment system") || p == "nes" || p.contains("famicom")
+        } else if p.contains("nintendo entertainment system")
+            || p == "nes"
+            || p.contains("famicom")
+            || p.contains("family computer")
         {
             set.insert("nes".into());
             set.insert("fc".into());
@@ -578,6 +887,9 @@ fn game_platform_systems(game: &Game) -> HashSet<String> {
         } else if p == "playstation" || p.contains("ps1") || p.contains("psx") {
             set.insert("psx".into());
             set.insert("ps".into());
+        } else if p.contains("sega cd") || p.contains("mega-cd") {
+            set.insert("segacd".into());
+            set.insert("mdcd".into());
         } else if p.contains("genesis") || p.contains("mega drive") {
             set.insert("megadrive".into());
             set.insert("genesis".into());
@@ -595,11 +907,23 @@ fn game_platform_systems(game: &Game) -> HashSet<String> {
         } else if p.contains("turbografx") || p.contains("pc engine") {
             set.insert("pcengine".into());
             set.insert("pce".into());
+        } else if p.contains("neo geo pocket color") {
+            set.insert("ngpc".into());
+        } else if p.contains("neo geo pocket") {
+            set.insert("ngp".into());
+        } else if p.contains("wonderswan color") {
+            set.insert("wonderswancolor".into());
+        } else if p.contains("wonderswan") {
+            set.insert("wonderswan".into());
+            set.insert("ws".into());
         } else if p.contains("arcade") || p.contains("neo geo") {
             set.insert("arcade".into());
             set.insert("fbneo".into());
             set.insert("mame".into());
             set.insert("neogeo".into());
+        } else if p.contains("pico-8") {
+            set.insert("pico-8".into());
+            set.insert("pico".into());
         } else if p.contains("pc")
             || p.contains("linux")
             || p.contains("portmaster")
@@ -797,5 +1121,163 @@ mod tests {
         let matches = index.find_matches(&game, 5);
         assert_eq!(matches.len(), 1);
         assert!(matches[0].score >= 100);
+    }
+
+    #[test]
+    fn deduplicates_multi_region_and_reverse_matches_library() {
+        let mk = |path: &str, sys: &str, label: &str, stem: &str, pref: bool| LocalRom {
+            path: PathBuf::from(path),
+            filename: format!("{stem}.gba"),
+            system: sys.into(),
+            system_label: label.into(),
+            display_name: clean_display_name(stem),
+            norm_name: normalize_title(stem),
+            tokens: tokenize(&normalize_title(stem)),
+            emulator: "retroarch".into(),
+            core: "mgba".into(),
+            is_preferred_region: pref,
+        };
+        let index = RomIndex::from_roms(
+            vec![
+                mk(
+                    "/roms/gba/Advance Wars (Japan).gba",
+                    "gba",
+                    "GBA",
+                    "Advance Wars (Japan)",
+                    false,
+                ),
+                mk(
+                    "/roms/gba/Advance Wars (USA).gba",
+                    "gba",
+                    "GBA",
+                    "Advance Wars (USA)",
+                    true,
+                ),
+                mk(
+                    "/roms/snes/Chrono Trigger (USA).sfc",
+                    "snes",
+                    "SNES",
+                    "Chrono Trigger (USA)",
+                    true,
+                ),
+            ],
+            2,
+        );
+        let unique = index.unique_roms();
+        assert_eq!(unique.len(), 2);
+        assert_eq!(unique[0].filename, "Advance Wars (USA).gba");
+
+        let buckets = index.system_buckets();
+        assert_eq!(buckets.len(), 2);
+
+        let g1 = Game {
+            id: 101,
+            source: "igdb".into(),
+            name: "Advance Wars".into(),
+            platforms: vec!["Game Boy Advance".into()],
+            ..Default::default()
+        };
+        let g2 = Game {
+            id: 102,
+            source: "igdb".into(),
+            name: "Chrono Trigger".into(),
+            platforms: vec!["Super Nintendo Entertainment System".into()],
+            ..Default::default()
+        };
+        let matched = match_roms_against_library(&unique, &[&g1, &g2]);
+        assert_eq!(matched.len(), 2);
+        match matched.get("gba:advance wars").unwrap() {
+            MatchAssessment::Confident(c) => {
+                assert_eq!(c.game.id, 101);
+                assert!(c.platform_matched);
+            }
+            other => panic!("expected confident GBA match, got {other:?}"),
+        }
+        match matched.get("snes:chrono trigger").unwrap() {
+            MatchAssessment::Confident(c) => {
+                assert_eq!(c.game.id, 102);
+                assert!(c.platform_matched);
+            }
+            other => panic!("expected confident SNES match, got {other:?}"),
+        }
+        assert_eq!(
+            igdb_platforms_for_system("gba"),
+            vec!["Game Boy Advance".to_string()]
+        );
+    }
+
+    #[test]
+    fn guards_platform_mismatch_and_flags_duplicate_titles_for_review() {
+        let snes_rom = LocalRom {
+            path: PathBuf::from("/roms/snes/Aladdin (USA).sfc"),
+            filename: "Aladdin (USA).sfc".into(),
+            system: "snes".into(),
+            system_label: "SNES".into(),
+            display_name: "Aladdin".into(),
+            norm_name: normalize_title("Aladdin (USA)"),
+            tokens: tokenize(&normalize_title("Aladdin (USA)")),
+            emulator: "retroarch".into(),
+            core: "snes9x".into(),
+            is_preferred_region: true,
+        };
+
+        let genesis_only = Game {
+            id: 201,
+            source: "igdb".into(),
+            name: "Disney's Aladdin".into(),
+            platforms: vec!["Sega Mega Drive/Genesis".into()],
+            ..Default::default()
+        };
+        let aladdin_genesis = Game {
+            id: 202,
+            source: "igdb".into(),
+            name: "Aladdin".into(),
+            platforms: vec!["Sega Mega Drive/Genesis".into()],
+            ..Default::default()
+        };
+        let aladdin_snes = Game {
+            id: 203,
+            source: "igdb".into(),
+            name: "Aladdin".into(),
+            platforms: vec!["Super Nintendo Entertainment System".into()],
+            ..Default::default()
+        };
+        let aladdin_snes_dup = Game {
+            id: 204,
+            source: "igdb".into(),
+            name: "Aladdin".into(),
+            platforms: vec!["Super Nintendo Entertainment System".into()],
+            ..Default::default()
+        };
+
+        // Wrong platform alone -> NeedsReview, NEVER auto-matched!
+        match assess_rom_candidates(&snes_rom, std::slice::from_ref(&aladdin_genesis)) {
+            MatchAssessment::NeedsReview { reason, candidates } => {
+                assert!(reason.contains("Platform"));
+                assert!(!candidates[0].platform_matched);
+            }
+            other => panic!("expected platform mismatch review, got {other:?}"),
+        }
+
+        // SNES + Genesis versions exist -> platform check picks SNES cleanly as Confident!
+        match assess_rom_candidates(
+            &snes_rom,
+            &[aladdin_genesis, aladdin_snes.clone(), genesis_only],
+        ) {
+            MatchAssessment::Confident(c) => {
+                assert_eq!(c.game.id, 203);
+                assert!(c.platform_matched);
+            }
+            other => panic!("expected confident SNES disambiguation, got {other:?}"),
+        }
+
+        // Two distinct games with same title on the SAME platform -> NeedsReview (ask user!)
+        match assess_rom_candidates(&snes_rom, &[aladdin_snes, aladdin_snes_dup]) {
+            MatchAssessment::NeedsReview { reason, candidates } => {
+                assert!(reason.contains("similar"));
+                assert_eq!(candidates.len(), 2);
+            }
+            other => panic!("expected duplicate review prompt, got {other:?}"),
+        }
     }
 }

@@ -14,3 +14,7 @@ large_text = true
 demo_mode = false
 grid_view = true
 window_scale = 2
+
+# Optional list ID to automatically import platform-verified device ROMs into on sync/rescan.
+# Set directly from Settings -> Auto-Import Device or On Device -> START.
+auto_import_list_id = ""
