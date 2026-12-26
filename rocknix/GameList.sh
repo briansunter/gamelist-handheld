@@ -35,10 +35,11 @@ while true; do
   "$APP_DIR/gamelist-rocknix" "$@" >> "$APP_DIR/log.txt" 2>&1
   if [ -s "$LAUNCH_FILE" ]; then
     mv "$LAUNCH_FILE" "${LAUNCH_FILE}.run"
-    echo "[GameList] Launching game via ${LAUNCH_FILE}.run" >> "$APP_DIR/log.txt"
+    echo "[GameList] Running handoff via ${LAUNCH_FILE}.run" >> "$APP_DIR/log.txt"
     cat "${LAUNCH_FILE}.run" >> "$APP_DIR/log.txt"
     /bin/bash "${LAUNCH_FILE}.run" >> "$APP_DIR/log.txt" 2>&1
     rm -f "${LAUNCH_FILE}.run"
+    sync || true
     cd "$APP_DIR" || exit 1
     continue
   fi

@@ -1,9 +1,11 @@
 use crate::app::{
     App, ConnectionState, DeviceFilter, DeviceMatchStatus, DiscoverPreset, Modal, Screen, Tab,
+    UpdateState,
 };
 use crate::gfx::{draw_glow_frame, Canvas, FontKind};
 use crate::model::{Game, ListSort, PadTone};
 use crate::theme::{self, Rgba, BOTTOM_BAR_H, CONTENT_H, CONTENT_Y, SCREEN_H, SCREEN_W, TOP_BAR_H};
+use crate::updater::CURRENT_VERSION;
 
 pub fn render_app(app: &mut App, canvas: &mut Canvas) {
     canvas.clear_clip();
@@ -170,27 +172,58 @@ fn render_top_bar_tabs(app: &App, canvas: &mut Canvas, active: Tab) {
     canvas.fill_round_rect(tx, 11.0, 26.0, 20.0, 5.5, theme::SURFACE_2);
     canvas.draw_text_centered(FontKind::Mono, 11.0, tx + 13.0, 14.5, "R1", theme::TEXT_2);
 
-    let (dot_col, status_label) = if app.sync_in_flight {
-        (theme::QUEUED, "Sync")
+    let (dot_col, status_label) = if let Some(tag) = app.available_update_tag() {
+        (theme::FINISHED, format!("Up {tag}"))
+    } else if app.sync_in_flight {
+        (theme::QUEUED, "Sync".into())
     } else {
         match app.conn {
-            ConnectionState::Online => (theme::FINISHED, "Live"),
-            ConnectionState::Demo => (theme::ACCENT_2, "Demo"),
-            ConnectionState::Connecting => (theme::QUEUED, "Conn"),
-            ConnectionState::Offline => (theme::LOW, "Off"),
+            ConnectionState::Online => (theme::FINISHED, "Live".into()),
+            ConnectionState::Demo => (theme::ACCENT_2, "Demo".into()),
+            ConnectionState::Connecting => (theme::QUEUED, "Conn".into()),
+            ConnectionState::Offline => (theme::LOW, "Off".into()),
         }
     };
-    let rx = SCREEN_W as f32 - 68.0;
-    canvas.fill_round_rect(rx, 10.0, 58.0, 22.0, 11.0, theme::SURFACE);
-    canvas.stroke_round_rect(rx, 10.0, 58.0, 22.0, 11.0, 1.0, theme::LINE);
+    let sw =
+        (canvas.measure_text(FontKind::SemiBold, 11.5, &status_label) + 28.0).clamp(58.0, 96.0);
+    let rx = SCREEN_W as f32 - sw - 10.0;
+    canvas.fill_round_rect(
+        rx,
+        10.0,
+        sw,
+        22.0,
+        11.0,
+        if app.available_update_tag().is_some() {
+            theme::FINISHED.with_alpha(46)
+        } else {
+            theme::SURFACE
+        },
+    );
+    canvas.stroke_round_rect(
+        rx,
+        10.0,
+        sw,
+        22.0,
+        11.0,
+        1.0,
+        if app.available_update_tag().is_some() {
+            theme::FINISHED
+        } else {
+            theme::LINE
+        },
+    );
     canvas.fill_circle(rx + 12.0, 21.0, 4.0, dot_col);
     canvas.draw_text(
         FontKind::SemiBold,
         11.5,
         rx + 21.0,
         14.0,
-        status_label,
-        theme::TEXT,
+        &status_label,
+        if app.available_update_tag().is_some() {
+            theme::FINISHED
+        } else {
+            theme::TEXT
+        },
     );
 }
 
@@ -2020,12 +2053,13 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
         "Game List",
         theme::TEXT,
     );
+    let ver_line = format!("ROCKNIX • RG35XXSP • v{CURRENT_VERSION}");
     canvas.draw_text(
         FontKind::Mono,
-        11.0,
+        10.5,
         pad + 14.0,
         top + 34.0,
-        "ROCKNIX • RG35XXSP",
+        &ver_line,
         theme::ACCENT_2,
     );
 
@@ -2113,7 +2147,24 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
     } else {
         theme::MUTED
     };
-    let items: [(&str, String, Rgba); 13] = [
+    let (update_val, update_col) = match &app.update_state {
+        UpdateState::Idle => (format!("Check (v{CURRENT_VERSION})"), theme::ACCENT_2),
+        UpdateState::Checking => ("Checking GitHub…".into(), theme::QUEUED),
+        UpdateState::UpToDate => (format!("Up to date (v{CURRENT_VERSION})"), theme::FINISHED),
+        UpdateState::Available(r) => (format!("Download {}!", r.tag), theme::FINISHED),
+        UpdateState::Downloading {
+            downloaded, total, ..
+        } => {
+            if *total > 0 {
+                let pct = ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32;
+                (format!("Downloading {pct}%"), theme::PLAYING)
+            } else {
+                ("Downloading…".into(), theme::PLAYING)
+            }
+        }
+        UpdateState::Error => ("Retry check".into(), theme::LOW),
+    };
+    let items: [(&str, String, Rgba); 15] = [
         (
             "Sync Library Now",
             app.store
@@ -2128,6 +2179,20 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
             theme::PLAYING,
         ),
         ("Auto-Import Device", auto_list, auto_col),
+        ("App Update (GitHub)", update_val, update_col),
+        (
+            "Auto-Update on Boot",
+            if app.config.auto_install_updates {
+                "ON (Auto-Install)".into()
+            } else {
+                "Notify Only".into()
+            },
+            if app.config.auto_install_updates {
+                theme::FINISHED
+            } else {
+                theme::MUTED
+            },
+        ),
         (
             "Text Size",
             if app.config.large_text {
@@ -2220,7 +2285,7 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
             right_x + 12.0,
             y + (row_h - if lg { 14.0 } else { 12.5 }) * 0.45,
             label,
-            if i == 12 { theme::LOW } else { theme::TEXT },
+            if i == 14 { theme::LOW } else { theme::TEXT },
         );
         let vsz = if lg { 12.0 } else { 11.0 };
         let vw = canvas.measure_text(FontKind::Mono, vsz, val).min(168.0);
@@ -2241,7 +2306,7 @@ fn render_settings(app: &mut App, canvas: &mut Canvas, pulse: f32) {
                 right_w,
                 row_h,
                 10.0,
-                if i == 12 { theme::LOW } else { theme::FOCUS },
+                if i == 14 { theme::LOW } else { theme::FOCUS },
                 pulse,
             );
         } else {
@@ -4337,6 +4402,200 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
             fx += canvas.draw_button_hint(fx, fy, "A", "Confirm") + 14.0;
             fx += canvas.draw_button_hint(fx, fy, "Y", "Manual Search") + 14.0;
             canvas.draw_button_hint(fx, fy, "B", "Cancel");
+        }
+        Modal::UpdatePrompt {
+            release,
+            install_focused,
+        } => {
+            canvas.fill_rect(
+                0.0,
+                0.0,
+                SCREEN_W as f32,
+                SCREEN_H as f32,
+                Rgba::rgba(6, 6, 12, 218),
+            );
+            let mw = 510.0;
+            let mh = 294.0;
+            let mx = (SCREEN_W as f32 - mw) * 0.5;
+            let my = (SCREEN_H as f32 - mh) * 0.5;
+
+            canvas.fill_round_rect(mx, my, mw, mh, 16.0, theme::BG_RAISED);
+            canvas.stroke_round_rect(mx, my, mw, mh, 16.0, 1.5, theme::FINISHED);
+
+            canvas.draw_pill(
+                mx + 18.0,
+                my + 16.0,
+                "GITHUB RELEASE",
+                theme::FINISHED.with_alpha(48),
+                theme::FINISHED,
+                10.5,
+            );
+            let title = format!("Update Available: {}", release.tag);
+            canvas.draw_text_ellipsis(
+                FontKind::Display,
+                18.5,
+                mx + 18.0,
+                my + 44.0,
+                mw - 36.0,
+                &title,
+                theme::TEXT,
+            );
+
+            let meta = format!(
+                "v{CURRENT_VERSION} → {}  •  {:.1} MB  •  SHA-256 verified",
+                release.tag,
+                release.size_mb()
+            );
+            canvas.draw_text_ellipsis(
+                FontKind::Mono,
+                11.5,
+                mx + 18.0,
+                my + 72.0,
+                mw - 36.0,
+                &meta,
+                theme::PLAYING,
+            );
+
+            // Release notes box
+            let notes_y = my + 98.0;
+            let notes_h = 104.0;
+            canvas.fill_round_rect(mx + 16.0, notes_y, mw - 32.0, notes_h, 10.0, theme::SURFACE);
+            canvas.stroke_round_rect(
+                mx + 16.0,
+                notes_y,
+                mw - 32.0,
+                notes_h,
+                10.0,
+                1.0,
+                theme::LINE,
+            );
+            let notes_text = if release.notes.is_empty() {
+                "New ROCKNIX release ready to download from GitHub Releases. Your config.toml and cached covers will be preserved."
+            } else {
+                release.notes.as_str()
+            };
+            canvas.draw_text_wrapped(
+                FontKind::Regular,
+                12.0,
+                mx + 26.0,
+                notes_y + 10.0,
+                mw - 52.0,
+                5,
+                17.0,
+                notes_text,
+                theme::TEXT_2,
+            );
+
+            // Progress bar OR Download / Later action buttons
+            let act_y = my + 216.0;
+            if let UpdateState::Downloading {
+                downloaded, total, ..
+            } = &app.update_state
+            {
+                let frac = if *total > 0 {
+                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.15
+                };
+                canvas.fill_round_rect(mx + 16.0, act_y, mw - 32.0, 38.0, 10.0, theme::SURFACE);
+                canvas.fill_round_rect(
+                    mx + 18.0,
+                    act_y + 2.0,
+                    (mw - 36.0) * frac.max(0.05),
+                    34.0,
+                    8.0,
+                    theme::FINISHED.with_alpha(72),
+                );
+                canvas.stroke_round_rect(
+                    mx + 16.0,
+                    act_y,
+                    mw - 32.0,
+                    38.0,
+                    10.0,
+                    1.2,
+                    theme::FINISHED,
+                );
+                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                let tot_mb = *total as f64 / (1024.0 * 1024.0);
+                let status = if *total > 0 {
+                    format!("Downloading & verifying… {dl_mb:.1} / {tot_mb:.1} MB")
+                } else {
+                    format!("Downloading & verifying… {dl_mb:.1} MB")
+                };
+                canvas.draw_text_centered(
+                    FontKind::SemiBold,
+                    13.0,
+                    mx + mw * 0.5,
+                    act_y + 11.0,
+                    &status,
+                    theme::TEXT,
+                );
+            } else {
+                let bw = (mw - 44.0) * 0.5;
+                let lx = mx + 16.0;
+                let rx = lx + bw + 12.0;
+
+                canvas.fill_round_rect(
+                    lx,
+                    act_y,
+                    bw,
+                    38.0,
+                    10.0,
+                    if *install_focused {
+                        theme::FINISHED
+                    } else {
+                        theme::SURFACE
+                    },
+                );
+                canvas.draw_text_centered(
+                    FontKind::SemiBold,
+                    13.5,
+                    lx + bw * 0.5,
+                    act_y + 10.5,
+                    "Download & Restart",
+                    if *install_focused {
+                        theme::ON_FILL
+                    } else {
+                        theme::TEXT
+                    },
+                );
+                if *install_focused {
+                    draw_glow_frame(canvas, lx, act_y, bw, 38.0, 10.0, theme::FINISHED, pulse);
+                } else {
+                    canvas.stroke_round_rect(lx, act_y, bw, 38.0, 10.0, 1.0, theme::LINE);
+                }
+
+                canvas.fill_round_rect(
+                    rx,
+                    act_y,
+                    bw,
+                    38.0,
+                    10.0,
+                    if !*install_focused {
+                        theme::SURFACE_2
+                    } else {
+                        theme::SURFACE
+                    },
+                );
+                canvas.draw_text_centered(
+                    FontKind::SemiBold,
+                    13.5,
+                    rx + bw * 0.5,
+                    act_y + 10.5,
+                    "Later",
+                    theme::TEXT,
+                );
+                if !*install_focused {
+                    draw_glow_frame(canvas, rx, act_y, bw, 38.0, 10.0, theme::FOCUS, pulse);
+                } else {
+                    canvas.stroke_round_rect(rx, act_y, bw, 38.0, 10.0, 1.0, theme::LINE);
+                }
+            }
+
+            let fy = my + mh - 26.0;
+            let mut fx = mx + 18.0;
+            fx += canvas.draw_button_hint(fx, fy, "A", "Confirm") + 14.0;
+            canvas.draw_button_hint(fx, fy, "B", "Close");
         }
     }
 }

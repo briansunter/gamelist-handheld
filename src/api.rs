@@ -6,6 +6,9 @@ use crate::roms::{
     assess_rom_candidates, evaluate_rom_candidate, igdb_platforms_for_system,
     rank_candidates_for_rom, CandidateMatch, LocalRom, MatchAssessment,
 };
+use crate::updater::{
+    check_latest_release, current_app_dir, download_and_stage_update, ReleaseInfo, UPDATE_REPO,
+};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -502,6 +505,12 @@ pub enum ApiCommand {
         list_name: String,
         games: Vec<Game>,
     },
+    CheckAppUpdate {
+        manual: bool,
+    },
+    DownloadAppUpdate {
+        release: ReleaseInfo,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -556,6 +565,18 @@ pub enum ApiEvent {
         already_present: usize,
         failed: usize,
     },
+    UpdateChecked {
+        manual: bool,
+        result: Result<Option<ReleaseInfo>, String>,
+    },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateStaged {
+        tag: String,
+    },
+    UpdateFailed(String),
 }
 
 pub struct ApiWorker {
@@ -863,6 +884,47 @@ impl ApiWorker {
                                 let _ = evt_tx.send(ApiEvent::MutationFailed(e.to_string()));
                             }
                         }
+                    }
+                    ApiCommand::CheckAppUpdate { manual } => {
+                        let tx = evt_tx.clone();
+                        thread::spawn(move || {
+                            let res = check_latest_release(UPDATE_REPO).map_err(|e| e.to_string());
+                            let _ = tx.send(ApiEvent::UpdateChecked {
+                                manual,
+                                result: res,
+                            });
+                        });
+                    }
+                    ApiCommand::DownloadAppUpdate { release } => {
+                        let tx = evt_tx.clone();
+                        thread::spawn(move || {
+                            let app_dir = match current_app_dir() {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    let _ = tx.send(ApiEvent::UpdateFailed(e.to_string()));
+                                    return;
+                                }
+                            };
+                            let tag = release.tag.clone();
+                            let tx_prog = tx.clone();
+                            match download_and_stage_update(
+                                &release,
+                                &app_dir,
+                                move |downloaded, total| {
+                                    let _ = tx_prog.send(ApiEvent::UpdateDownloadProgress {
+                                        downloaded,
+                                        total,
+                                    });
+                                },
+                            ) {
+                                Ok(_) => {
+                                    let _ = tx.send(ApiEvent::UpdateStaged { tag });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(ApiEvent::UpdateFailed(e.to_string()));
+                                }
+                            }
+                        });
                     }
                 }
             }

@@ -10,6 +10,7 @@ mod osk;
 mod render;
 mod roms;
 mod theme;
+mod updater;
 
 use anyhow::{anyhow, Result};
 use app::{App, Modal, OskTarget, Tab};
@@ -30,6 +31,8 @@ struct CliArgs {
     demo: bool,
     check_sync: bool,
     check_roms: bool,
+    check_update: bool,
+    self_update: bool,
     import_device: Option<String>,
     dry_run: bool,
     screenshot_demo: Option<PathBuf>,
@@ -44,6 +47,8 @@ fn parse_args() -> CliArgs {
         demo: false,
         check_sync: false,
         check_roms: false,
+        check_update: false,
+        self_update: false,
         import_device: None,
         dry_run: false,
         screenshot_demo: None,
@@ -56,6 +61,8 @@ fn parse_args() -> CliArgs {
             "--demo" => cli.demo = true,
             "--check-sync" => cli.check_sync = true,
             "--check-roms" => cli.check_roms = true,
+            "--check-update" => cli.check_update = true,
+            "--self-update" => cli.self_update = true,
             "--dry-run" => cli.dry_run = true,
             "--import-device" => {
                 if let Some(name) = args.next() {
@@ -86,6 +93,8 @@ fn parse_args() -> CliArgs {
                        --demo                       Start with built-in retro showcase library\n\
                        --check-sync                 Verify API sync and list summary\n\
                        --check-roms                 Scan local ROMs & check library matches\n\
+                       --check-update               Check GitHub Releases for a newer version\n\
+                       --self-update                Download & stage latest GitHub Release (ROCKNIX)\n\
                        --import-device <list>       Discover ROMs & import verified matches to <list>\n\
                        --dry-run                    Preview --import-device without modifying server\n\
                        --windowed                   Force windowed mode (default on macOS)\n\
@@ -163,6 +172,64 @@ fn main() -> Result<()> {
             for (gname, sys, file, score) in samples {
                 println!("  [{sys:4}] ({score:3}) {gname}  -->  {file}");
             }
+        }
+        return Ok(());
+    }
+
+    if cli.check_update {
+        println!(
+            "Current version: v{} (checking github.com/{}...)",
+            updater::CURRENT_VERSION,
+            updater::UPDATE_REPO
+        );
+        match updater::check_latest_release(updater::UPDATE_REPO)? {
+            Some(rel) => {
+                println!(
+                    "Update available: {} ({:.1} MB) — {}",
+                    rel.tag,
+                    rel.size_mb(),
+                    rel.asset_url
+                );
+            }
+            None => println!("Already up to date (v{}).", updater::CURRENT_VERSION),
+        }
+        return Ok(());
+    }
+
+    if cli.self_update {
+        if !updater::supports_in_app_install() {
+            return Err(anyhow!(
+                "--self-update installs the ROCKNIX aarch64 release binary (run on handheld)"
+            ));
+        }
+        match updater::check_latest_release(updater::UPDATE_REPO)? {
+            Some(rel) => {
+                println!("Downloading {} ({:.1} MB)...", rel.tag, rel.size_mb());
+                let app_dir = updater::current_app_dir()?;
+                let handoff = updater::download_and_stage_update(&rel, &app_dir, |d, t| {
+                    if t > 0 {
+                        eprint!(
+                            "\r  {:.1} / {:.1} MB",
+                            d as f64 / 1048576.0,
+                            t as f64 / 1048576.0
+                        );
+                    }
+                })?;
+                eprintln!();
+                println!(
+                    "Staged update handoff at {} — applying...",
+                    handoff.display()
+                );
+                let status = std::process::Command::new("/bin/bash")
+                    .arg(&handoff)
+                    .status()?;
+                if !status.success() {
+                    return Err(anyhow!("Update script exited with {status}"));
+                }
+                let _ = std::fs::remove_file(&handoff);
+                println!("Updated cleanly to {}!", rel.tag);
+            }
+            None => println!("Already up to date (v{}).", updater::CURRENT_VERSION),
         }
         return Ok(());
     }

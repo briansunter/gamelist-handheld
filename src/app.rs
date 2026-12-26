@@ -15,6 +15,7 @@ use crate::roms::{
     write_launch_handoff, CandidateMatch, LocalRom, MatchAssessment, RomIndex, RomMatch,
     SystemBucket,
 };
+use crate::updater::{supports_in_app_install, ReleaseInfo, CURRENT_VERSION};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -258,6 +259,20 @@ pub enum OskTarget {
 }
 
 #[derive(Debug, Clone)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    Error,
+}
+
+#[derive(Debug, Clone)]
 pub enum Modal {
     Osk {
         osk: OnScreenKeyboard,
@@ -315,6 +330,10 @@ pub enum Modal {
         loading: bool,
         selected: usize,
         custom_query: Option<String>,
+    },
+    UpdatePrompt {
+        release: ReleaseInfo,
+        install_focused: bool,
     },
 }
 
@@ -404,6 +423,9 @@ pub struct App {
     auto_import_ran_for_scan: bool,
     pending_auto_import_list_name: Option<String>,
     auto_import_match_buffer: Vec<Game>,
+
+    // GitHub Releases self-update state
+    pub update_state: UpdateState,
 }
 
 impl App {
@@ -507,6 +529,7 @@ impl App {
             auto_import_ran_for_scan: false,
             pending_auto_import_list_name: None,
             auto_import_match_buffer: Vec::new(),
+            update_state: UpdateState::Idle,
         };
 
         if app.config.demo_mode {
@@ -520,6 +543,9 @@ impl App {
         } else {
             app.trigger_sync();
             app.trigger_discover();
+            if app.config.auto_check_updates {
+                app.trigger_update_check(false);
+            }
         }
         app
     }
@@ -859,6 +885,103 @@ impl App {
                     self.trigger_sync();
                 }
             }
+            ApiEvent::UpdateChecked { manual, result } => match result {
+                Ok(Some(release)) => {
+                    let tag = release.tag.clone();
+                    self.update_state = UpdateState::Available(release.clone());
+                    if manual {
+                        self.modal = Some(Modal::UpdatePrompt {
+                            release,
+                            install_focused: true,
+                        });
+                    } else if self.config.auto_install_updates && supports_in_app_install() {
+                        self.start_update_download(release);
+                    } else {
+                        self.notify(
+                            format!("Update {tag} available — open Settings to download"),
+                            false,
+                        );
+                    }
+                }
+                Ok(None) => {
+                    self.update_state = UpdateState::UpToDate;
+                    if manual {
+                        self.notify(format!("Up to date (v{CURRENT_VERSION})"), false);
+                    }
+                }
+                Err(e) => {
+                    self.update_state = UpdateState::Error;
+                    if manual {
+                        self.notify(format!("Update check failed: {e}"), true);
+                    }
+                }
+            },
+            ApiEvent::UpdateDownloadProgress { downloaded, total } => {
+                if let UpdateState::Downloading {
+                    downloaded: d,
+                    total: t,
+                    ..
+                } = &mut self.update_state
+                {
+                    *d = downloaded;
+                    if total > 0 {
+                        *t = total;
+                    }
+                }
+            }
+            ApiEvent::UpdateStaged { tag } => {
+                self.notify(format!("Updated to {tag} — restarting…"), false);
+                self.should_quit = true;
+            }
+            ApiEvent::UpdateFailed(e) => {
+                self.update_state = UpdateState::Error;
+                self.notify(format!("Update failed: {e}"), true);
+            }
+        }
+    }
+
+    pub fn trigger_update_check(&mut self, manual: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        if manual {
+            self.notify("Checking GitHub Releases for updates…", false);
+        }
+        self.worker.send(ApiCommand::CheckAppUpdate { manual });
+    }
+
+    pub fn start_update_download(&mut self, release: ReleaseInfo) {
+        if !supports_in_app_install() {
+            self.notify(
+                format!(
+                    "{} is a ROCKNIX aarch64 release — install from handheld or git pull",
+                    release.tag
+                ),
+                false,
+            );
+            return;
+        }
+        let total = release.asset_size;
+        let tag = release.tag.clone();
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total,
+        };
+        self.notify(format!("Downloading {tag} (SHA-256 verified)…"), false);
+        self.worker.send(ApiCommand::DownloadAppUpdate { release });
+    }
+
+    pub fn available_update_tag(&self) -> Option<&str> {
+        match &self.update_state {
+            UpdateState::Available(r) | UpdateState::Downloading { release: r, .. } => {
+                Some(r.tag.as_str())
+            }
+            _ => None,
         }
     }
 
@@ -1561,6 +1684,39 @@ impl App {
                 }
                 self.modal = Some(modal);
             }
+            Modal::UpdatePrompt {
+                release,
+                install_focused,
+            } => {
+                let downloading = matches!(self.update_state, UpdateState::Downloading { .. });
+                if downloading {
+                    // Allow dismissing modal to keep browsing while download finishes
+                    if btn == Button::B {
+                        return;
+                    }
+                    self.modal = Some(modal);
+                    return;
+                }
+                match btn {
+                    Button::Left | Button::Right | Button::Up | Button::Down => {
+                        *install_focused = !*install_focused;
+                        self.modal = Some(modal);
+                    }
+                    Button::B => {}
+                    Button::A => {
+                        if *install_focused {
+                            let rel = release.clone();
+                            self.start_update_download(rel);
+                            if matches!(self.update_state, UpdateState::Downloading { .. }) {
+                                self.modal = Some(modal);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.modal = Some(modal);
+                    }
+                }
+            }
         }
     }
 
@@ -2098,7 +2254,7 @@ impl App {
     }
 
     fn handle_settings_button(&mut self, btn: Button) {
-        const TOTAL: usize = 13;
+        const TOTAL: usize = 15;
         match btn {
             Button::Up => self.settings_selected = (self.settings_selected + TOTAL - 1) % TOTAL,
             Button::Down => self.settings_selected = (self.settings_selected + 1) % TOTAL,
@@ -2115,7 +2271,32 @@ impl App {
                         auto_import_only: true,
                     });
                 }
-                3 => {
+                3 => match self.update_state.clone() {
+                    UpdateState::Available(release) => {
+                        self.modal = Some(Modal::UpdatePrompt {
+                            release,
+                            install_focused: true,
+                        });
+                    }
+                    UpdateState::Downloading { release, .. } => {
+                        self.modal = Some(Modal::UpdatePrompt {
+                            release,
+                            install_focused: true,
+                        });
+                    }
+                    _ => self.trigger_update_check(true),
+                },
+                4 => {
+                    self.config.auto_install_updates = !self.config.auto_install_updates;
+                    self.save_config_quiet();
+                    let state = if self.config.auto_install_updates {
+                        "ON (auto-install on boot)"
+                    } else {
+                        "Notify only"
+                    };
+                    self.notify(format!("Auto-Update: {state}"), false);
+                }
+                5 => {
                     self.config.large_text = !self.config.large_text;
                     self.save_config_quiet();
                     let label = if self.config.large_text {
@@ -2125,7 +2306,7 @@ impl App {
                     };
                     self.notify(format!("Text size: {label}"), false);
                 }
-                4 => {
+                6 => {
                     self.config.swap_ab = !self.config.swap_ab;
                     self.save_config_quiet();
                     let label = if self.config.swap_ab {
@@ -2135,7 +2316,7 @@ impl App {
                     };
                     self.notify(format!("A/B buttons: {label}"), false);
                 }
-                5 => {
+                7 => {
                     self.config.grid_view = !self.config.grid_view;
                     self.save_config_quiet();
                     let mode = if self.config.grid_view {
@@ -2145,8 +2326,8 @@ impl App {
                     };
                     self.notify(format!("Default view: {mode}"), false);
                 }
-                6 => self.rescan_roms(),
-                7 => {
+                8 => self.rescan_roms(),
+                9 => {
                     if self.config.demo_mode {
                         self.notify("Running in local Demo Mode", false);
                     } else {
@@ -2154,21 +2335,21 @@ impl App {
                         self.notify("Testing server connection...", false);
                     }
                 }
-                8 => self.open_osk(
+                10 => self.open_osk(
                     "Game List Server URL",
                     "https://gamelist.thoughtbubble.dev",
                     self.config.server_url.clone(),
                     160,
                     OskTarget::ServerUrl,
                 ),
-                9 => self.open_osk(
+                11 => self.open_osk(
                     "API Key (glk_...)",
                     "Paste or enter write/read key",
                     self.config.api_key.clone(),
                     160,
                     OskTarget::ApiKey,
                 ),
-                10 => {
+                12 => {
                     self.config.demo_mode = !self.config.demo_mode;
                     self.save_config_quiet();
                     if self.config.demo_mode {
@@ -2183,11 +2364,11 @@ impl App {
                         self.trigger_discover();
                     }
                 }
-                11 => {
+                13 => {
                     let removed = self.images.clear_disk_cache();
                     self.notify(format!("Cleared {removed} cached covers"), false);
                 }
-                12 => {
+                14 => {
                     self.should_quit = true;
                 }
                 _ => {}

@@ -50,6 +50,7 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
 - **Full Game List Sync**: Syncs the complete 6-item Pad (`Bookmarked`, `Queued`, `Playing`, `In Library`, `Played`, `Finished`), custom collections, ratings (`0–10`), start/finish dates, home pins, and personal reviews via the [Game List HTTP API](https://gamelist.thoughtbubble.dev/api-docs/index.html) (`Authorization: Bearer glk_...`).
 - **Offline-Ready Cache**: Caches your last synced library and cover art on your SD card (`gamelist/cache/`) so browsing stays instant without Wi-Fi.
 - **On-Device Game Discovery & Auto-Import**: Press **SELECT** from Home or Lists (or open **Settings → Discover Device Games**) to scan every system under `/storage/roms/*`, deduplicate multi-region/multi-disc files, verify matches strictly by **title AND console platform**, and bulk-import verified games into any existing or new list via `POST /api/imports`. Enable **Auto-Import Device** to automatically import newly added SD card ROMs on boot/rescan, while **duplicate titles and platform mismatches** (like *Disney's Aladdin* SNES vs. Genesis) are never guessed — they are flagged `? REVIEW` so you can pick the exact release or skip them.
+- **In-App GitHub Releases Auto-Updater**: Checks [GitHub Releases](https://github.com/briansunter/gamelist-handheld/releases) in the background on launch, shows an **`Up vX.Y.Z`** badge when a newer release is available, and lets you download, SHA-256 verify, and restart cleanly right from **Settings → App Update** (or enable **Auto-Update on Boot** for hands-free updates; preserves `config.toml` and `cache/`).
 - **Direct ROM & Port Launching**: Parses ROCKNIX's `es_systems.cfg`, scans `/storage/roms/*` (including PortMaster `.sh` ports), marks playable games with `▶ GBA` / `▶ SNES` / `▶ PORT` badges, and hands off cleanly to `/usr/bin/runemu.sh` — returning right back to Game List when you exit the game.
 - **Built-in Demo Showcase**: Explore the full UI immediately before adding an API key.
 
@@ -82,6 +83,8 @@ Browse your synced Game List collections with cover art, inspect **in-game IGDB 
    demo_mode = false
    grid_view = true
    auto_import_list_id = ""
+   auto_check_updates = true
+   auto_install_updates = false
    ```
    *(You can also enter your Server URL and API key directly on the handheld in **Settings** using the on-screen keyboard.)*
 5. On your handheld, open **Start → Game Settings → Update Gamelists**, then launch **Ports → GameList**!

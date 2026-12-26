@@ -26,6 +26,10 @@ pub struct AppConfig {
     pub cache_dir: Option<String>,
     /// Optional list ID to automatically import discovered device ROMs into on sync/rescan.
     pub auto_import_list_id: String,
+    /// Check GitHub Releases in the background on startup and notify when an update is available.
+    pub auto_check_updates: bool,
+    /// Automatically download, SHA-256 verify, and install updates on boot on ROCKNIX.
+    pub auto_install_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -40,6 +44,8 @@ impl Default for AppConfig {
             window_scale: 2,
             cache_dir: None,
             auto_import_list_id: String::new(),
+            auto_check_updates: true,
+            auto_install_updates: false,
         }
     }
 }
