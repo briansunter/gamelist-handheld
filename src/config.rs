@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     /// Automatically download, SHA-256 verify, and install updates on boot on ROCKNIX.
     pub auto_install_updates: bool,
+    /// Release tag the user chose to skip dismissing from automatic startup popups.
+    pub dismissed_update_tag: String,
 }
 
 impl Default for AppConfig {
@@ -46,6 +48,7 @@ impl Default for AppConfig {
             auto_import_list_id: String::new(),
             auto_check_updates: true,
             auto_install_updates: false,
+            dismissed_update_tag: String::new(),
         }
     }
 }

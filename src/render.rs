@@ -4403,10 +4403,7 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
             fx += canvas.draw_button_hint(fx, fy, "Y", "Manual Search") + 14.0;
             canvas.draw_button_hint(fx, fy, "B", "Cancel");
         }
-        Modal::UpdatePrompt {
-            release,
-            install_focused,
-        } => {
+        Modal::UpdatePrompt { release, selected } => {
             canvas.fill_rect(
                 0.0,
                 0.0,
@@ -4414,8 +4411,8 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                 SCREEN_H as f32,
                 Rgba::rgba(6, 6, 12, 218),
             );
-            let mw = 510.0;
-            let mh = 294.0;
+            let mw = 524.0;
+            let mh = 296.0;
             let mx = (SCREEN_W as f32 - mw) * 0.5;
             let my = (SCREEN_H as f32 - mh) * 0.5;
 
@@ -4486,7 +4483,7 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                 theme::TEXT_2,
             );
 
-            // Progress bar OR Download / Later action buttons
+            // Progress bar OR Download / Later / Skip action buttons
             let act_y = my + 216.0;
             if let UpdateState::Downloading {
                 downloaded, total, ..
@@ -4531,71 +4528,57 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                     theme::TEXT,
                 );
             } else {
-                let bw = (mw - 44.0) * 0.5;
-                let lx = mx + 16.0;
-                let rx = lx + bw + 12.0;
+                let inner_w = mw - 32.0;
+                let gap = 10.0;
+                let w0 = 224.0;
+                let w1 = (inner_w - w0 - gap * 2.0) * 0.5;
+                let x0 = mx + 16.0;
+                let x1 = x0 + w0 + gap;
+                let x2 = x1 + w1 + gap;
+                let skip_lbl = format!("Skip {}", release.tag);
+                let btns: [(f32, f32, &str, Rgba); 3] = [
+                    (x0, w0, "Download & Restart", theme::FINISHED),
+                    (x1, w1, "Later", theme::FOCUS),
+                    (x2, w1, &skip_lbl, theme::MUTED),
+                ];
 
-                canvas.fill_round_rect(
-                    lx,
-                    act_y,
-                    bw,
-                    38.0,
-                    10.0,
-                    if *install_focused {
+                for (i, (bx, bw, label, accent)) in btns.iter().enumerate() {
+                    let focused = i == *selected;
+                    let fill = if i == 0 && focused {
                         theme::FINISHED
-                    } else {
-                        theme::SURFACE
-                    },
-                );
-                canvas.draw_text_centered(
-                    FontKind::SemiBold,
-                    13.5,
-                    lx + bw * 0.5,
-                    act_y + 10.5,
-                    "Download & Restart",
-                    if *install_focused {
-                        theme::ON_FILL
-                    } else {
-                        theme::TEXT
-                    },
-                );
-                if *install_focused {
-                    draw_glow_frame(canvas, lx, act_y, bw, 38.0, 10.0, theme::FINISHED, pulse);
-                } else {
-                    canvas.stroke_round_rect(lx, act_y, bw, 38.0, 10.0, 1.0, theme::LINE);
-                }
-
-                canvas.fill_round_rect(
-                    rx,
-                    act_y,
-                    bw,
-                    38.0,
-                    10.0,
-                    if !*install_focused {
+                    } else if focused {
                         theme::SURFACE_2
                     } else {
                         theme::SURFACE
-                    },
-                );
-                canvas.draw_text_centered(
-                    FontKind::SemiBold,
-                    13.5,
-                    rx + bw * 0.5,
-                    act_y + 10.5,
-                    "Later",
-                    theme::TEXT,
-                );
-                if !*install_focused {
-                    draw_glow_frame(canvas, rx, act_y, bw, 38.0, 10.0, theme::FOCUS, pulse);
-                } else {
-                    canvas.stroke_round_rect(rx, act_y, bw, 38.0, 10.0, 1.0, theme::LINE);
+                    };
+                    canvas.fill_round_rect(*bx, act_y, *bw, 38.0, 10.0, fill);
+                    canvas.draw_text_centered(
+                        FontKind::SemiBold,
+                        if i == 0 { 13.0 } else { 12.0 },
+                        *bx + *bw * 0.5,
+                        act_y + 11.0,
+                        label,
+                        if i == 0 && focused {
+                            theme::ON_FILL
+                        } else if i == 2 && !focused {
+                            theme::MUTED
+                        } else {
+                            theme::TEXT
+                        },
+                    );
+                    if focused {
+                        draw_glow_frame(canvas, *bx, act_y, *bw, 38.0, 10.0, *accent, pulse);
+                    } else {
+                        canvas.stroke_round_rect(*bx, act_y, *bw, 38.0, 10.0, 1.0, theme::LINE);
+                    }
                 }
             }
 
             let fy = my + mh - 26.0;
             let mut fx = mx + 18.0;
-            fx += canvas.draw_button_hint(fx, fy, "A", "Confirm") + 14.0;
-            canvas.draw_button_hint(fx, fy, "B", "Close");
+            fx += canvas.draw_button_hint(fx, fy, "A", "Select") + 14.0;
+            fx += canvas.draw_button_hint(fx, fy, "L/R", "Choose") + 14.0;
+            canvas.draw_button_hint(fx, fy, "B", "Dismiss");
         }
     }
 }

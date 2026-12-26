@@ -333,7 +333,7 @@ pub enum Modal {
     },
     UpdatePrompt {
         release: ReleaseInfo,
-        install_focused: bool,
+        selected: usize, // 0=Download & Restart, 1=Later (dismiss), 2=Skip this version
     },
 }
 
@@ -426,6 +426,7 @@ pub struct App {
 
     // GitHub Releases self-update state
     pub update_state: UpdateState,
+    pending_update_popup: Option<ReleaseInfo>,
 }
 
 impl App {
@@ -530,6 +531,7 @@ impl App {
             pending_auto_import_list_name: None,
             auto_import_match_buffer: Vec::new(),
             update_state: UpdateState::Idle,
+            pending_update_popup: None,
         };
 
         if app.config.demo_mode {
@@ -632,6 +634,15 @@ impl App {
         let events = self.worker.poll();
         for evt in events {
             self.handle_api_event(evt);
+        }
+
+        if self.modal.is_none() {
+            if let Some(release) = self.pending_update_popup.take() {
+                self.modal = Some(Modal::UpdatePrompt {
+                    release,
+                    selected: 0,
+                });
+            }
         }
     }
 
@@ -892,15 +903,20 @@ impl App {
                     if manual {
                         self.modal = Some(Modal::UpdatePrompt {
                             release,
-                            install_focused: true,
+                            selected: 0,
                         });
                     } else if self.config.auto_install_updates && supports_in_app_install() {
                         self.start_update_download(release);
-                    } else {
-                        self.notify(
-                            format!("Update {tag} available — open Settings to download"),
-                            false,
-                        );
+                    } else if self.config.dismissed_update_tag != tag {
+                        // Show Update Available popup automatically (or queue until any active modal closes)
+                        if self.modal.is_none() {
+                            self.modal = Some(Modal::UpdatePrompt {
+                                release,
+                                selected: 0,
+                            });
+                        } else {
+                            self.pending_update_popup = Some(release);
+                        }
                     }
                 }
                 Ok(None) => {
@@ -1684,10 +1700,7 @@ impl App {
                 }
                 self.modal = Some(modal);
             }
-            Modal::UpdatePrompt {
-                release,
-                install_focused,
-            } => {
+            Modal::UpdatePrompt { release, selected } => {
                 let downloading = matches!(self.update_state, UpdateState::Downloading { .. });
                 if downloading {
                     // Allow dismissing modal to keep browsing while download finishes
@@ -1698,20 +1711,44 @@ impl App {
                     return;
                 }
                 match btn {
-                    Button::Left | Button::Right | Button::Up | Button::Down => {
-                        *install_focused = !*install_focused;
+                    Button::Left | Button::Up => {
+                        *selected = (*selected + 2) % 3;
                         self.modal = Some(modal);
                     }
-                    Button::B => {}
-                    Button::A => {
-                        if *install_focused {
+                    Button::Right | Button::Down => {
+                        *selected = (*selected + 1) % 3;
+                        self.modal = Some(modal);
+                    }
+                    Button::B => {
+                        self.notify(
+                            format!("Dismissed — download {} anytime in Settings", release.tag),
+                            false,
+                        );
+                    }
+                    Button::A => match *selected {
+                        0 => {
                             let rel = release.clone();
                             self.start_update_download(rel);
                             if matches!(self.update_state, UpdateState::Downloading { .. }) {
                                 self.modal = Some(modal);
                             }
                         }
-                    }
+                        1 => {
+                            self.notify(
+                                format!("Dismissed — download {} anytime in Settings", release.tag),
+                                false,
+                            );
+                        }
+                        _ => {
+                            let tag = release.tag.clone();
+                            self.config.dismissed_update_tag = tag.clone();
+                            self.save_config_quiet();
+                            self.notify(
+                                format!("Skipped {tag} (still available in Settings)"),
+                                false,
+                            );
+                        }
+                    },
                     _ => {
                         self.modal = Some(modal);
                     }
@@ -2275,13 +2312,13 @@ impl App {
                     UpdateState::Available(release) => {
                         self.modal = Some(Modal::UpdatePrompt {
                             release,
-                            install_focused: true,
+                            selected: 0,
                         });
                     }
                     UpdateState::Downloading { release, .. } => {
                         self.modal = Some(Modal::UpdatePrompt {
                             release,
-                            install_focused: true,
+                            selected: 0,
                         });
                     }
                     _ => self.trigger_update_check(true),
