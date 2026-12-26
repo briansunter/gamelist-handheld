@@ -6,31 +6,34 @@
 
 A native, 60fps [ROCKNIX](https://rocknix.org/) client for **[Game List](https://gamelist.thoughtbubble.dev)** built for 640×480 4:3 retro handhelds like the **Anbernic RG35XXSP** (Allwinner H700 `aarch64`) and other `aarch64` ROCKNIX devices.
 
-Browse your synced Game List collections with cover art, rate games `0–10`, manage **The Pad** (`Queued`, `In Library`, `Played`, `Finished`), search the IGDB catalog with a built-in D-pad on-screen keyboard, and **find & launch matching ROMs and PortMaster ports directly from your SD card**.
+Browse your synced Game List collections with cover art, inspect **in-game IGDB screenshots & artwork fullscreen**, rate games `0–10`, manage **The Pad** (`Bookmarked`, `Queued`, `Playing`, `In Library`, `Played`, `Finished`), search the IGDB catalog with a built-in D-pad on-screen keyboard, and **find & launch matching ROMs and PortMaster ports directly from your SD card**.
 
 <p align="center">
-  <img src="docs/screenshots/01-home.png" width="49%" alt="Home dashboard with Now Playing hero and Pad quick lists" />
-  <img src="docs/screenshots/03-collection-grid.png" width="49%" alt="3-column cover art grid with playable ROM badges" />
+  <img src="docs/screenshots/01-home.png" width="49%" alt="Home dashboard with Now Playing hero and 6-item Pad quick lists" />
+  <img src="docs/screenshots/03-collection-grid.png" width="49%" alt="3-column cover art grid with real box art and playable ROM badges" />
 </p>
 <p align="center">
-  <img src="docs/screenshots/05-game-detail.png" width="49%" alt="Game Detail screen with Pad toggles, rating bar, and Play button" />
-  <img src="docs/screenshots/06-launch-picker.png" width="49%" alt="Local ROM launch picker modal" />
+  <img src="docs/screenshots/05-game-detail.png" width="49%" alt="Game Detail screen with 6-item Pad, rating bar, Play button, and IGDB screenshots strip" />
+  <img src="docs/screenshots/06-game-screenshots.png" width="49%" alt="Fullscreen IGDB game screenshot viewer" />
 </p>
 
 <details>
-<summary><strong>More screenshots (Lists, Split View, Quick Manage, Discover, On-Screen Keyboard, Settings)</strong></summary>
+<summary><strong>More screenshots (Lists, Split View, Launch Picker, Quick Manage, Discover, Settings, On-Screen Keyboard)</strong></summary>
 
 <p align="center">
   <img src="docs/screenshots/02-lists.png" width="49%" alt="Lists manager showing built-in and custom collections" />
   <img src="docs/screenshots/04-collection-split.png" width="49%" alt="Split list view with live cover and review preview" />
 </p>
 <p align="center">
-  <img src="docs/screenshots/07-quick-manage.png" width="49%" alt="Quick Manage modal with Play on Device and Pad toggles" />
-  <img src="docs/screenshots/09-discover.png" width="49%" alt="Discover catalog browser with quick presets" />
+  <img src="docs/screenshots/07-launch-picker.png" width="49%" alt="Local ROM launch picker modal" />
+  <img src="docs/screenshots/08-quick-manage.png" width="49%" alt="Quick Manage modal with Play on Device and Pad toggles" />
 </p>
 <p align="center">
-  <img src="docs/screenshots/10-osk.png" width="49%" alt="Built-in D-pad On-Screen Keyboard" />
-  <img src="docs/screenshots/08-settings.png" width="49%" alt="Settings with Large Text mode, Swap A/B, and ROM scanner" />
+  <img src="docs/screenshots/09-discover.png" width="49%" alt="Discover catalog browser with quick presets" />
+  <img src="docs/screenshots/10-settings.png" width="49%" alt="Settings with Large Text mode, Swap A/B, and ROM scanner" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/11-osk.png" width="49%" alt="Built-in D-pad On-Screen Keyboard" />
 </p>
 
 </details>
@@ -39,7 +42,8 @@ Browse your synced Game List collections with cover art, rate games `0–10`, ma
 
 - **Built for Small 4:3 Screens**: Crisp **Large Text** mode (on by default for 3.5" 640×480 panels) with a spacious 3-column cover grid, high-contrast typography, and an optional Compact 4-column mode.
 - **Zero Fragile Dependencies**: Single ~6 MB `aarch64` binary with pure-Rust 2D rendering (`tiny-skia`), embedded open-source fonts (`fontdue` + Recursive), pure-Rust JPEG/PNG/WebP cover decoding, and pure-Rust TLS (`rustls` + `webpki-roots`). Dynamically links **only** ROCKNIX's system `libSDL2-2.0.so.0` and `glibc`.
-- **Full Game List Sync**: Syncs all lists, memberships, ratings (`0–10`), start/finish dates, home pins, and personal reviews via the [Game List HTTP API](https://gamelist.thoughtbubble.dev/api-docs/index.html) (`Authorization: Bearer glk_...`).
+- **In-Game Screenshots & Artwork Gallery**: Fetches IGDB screenshots and artwork from `/api/games/{id}/media`, renders a live 3-thumbnail preview strip on Game Detail, and opens a fullscreen 640×480 lightbox (`A` or `R1`) with instant `L/R` flipping and on-disk caching.
+- **Full Game List Sync**: Syncs the complete 6-item Pad (`Bookmarked`, `Queued`, `Playing`, `In Library`, `Played`, `Finished`), custom collections, ratings (`0–10`), start/finish dates, home pins, and personal reviews via the [Game List HTTP API](https://gamelist.thoughtbubble.dev/api-docs/index.html) (`Authorization: Bearer glk_...`).
 - **Offline-Ready Cache**: Caches your last synced library and cover art on your SD card (`gamelist/cache/`) so browsing stays instant without Wi-Fi.
 - **Direct ROM & Port Launching**: Parses ROCKNIX's `es_systems.cfg`, scans `/storage/roms/*` (including PortMaster `.sh` ports), marks playable games with `▶ GBA` / `▶ SNES` / `▶ PORT` badges, and hands off cleanly to `/usr/bin/runemu.sh` — returning right back to Game List when you exit the game.
 - **Built-in Demo Showcase**: Explore the full UI immediately before adding an API key.

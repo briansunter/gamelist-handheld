@@ -31,6 +31,7 @@ struct CliArgs {
     check_sync: bool,
     check_roms: bool,
     screenshot_demo: Option<PathBuf>,
+    screenshot_live: Option<PathBuf>,
     windowed: bool,
     scale: Option<u32>,
 }
@@ -42,6 +43,7 @@ fn parse_args() -> CliArgs {
         check_sync: false,
         check_roms: false,
         screenshot_demo: None,
+        screenshot_live: None,
         windowed: false,
         scale: None,
     };
@@ -59,6 +61,11 @@ fn parse_args() -> CliArgs {
             "--screenshot-demo" => {
                 if let Some(dir) = args.next() {
                     cli.screenshot_demo = Some(PathBuf::from(dir));
+                }
+            }
+            "--screenshot-live" => {
+                if let Some(dir) = args.next() {
+                    cli.screenshot_live = Some(PathBuf::from(dir));
                 }
             }
             "--help" | "-h" => {
@@ -146,6 +153,10 @@ fn main() -> Result<()> {
             }
         }
         return Ok(());
+    }
+
+    if let Some(out_dir) = cli.screenshot_live {
+        return render_live_showcase_screenshots(&out_dir);
     }
 
     if let Some(out_dir) = cli.screenshot_demo {
@@ -240,32 +251,32 @@ fn render_demo_screenshots(out_dir: &PathBuf) -> Result<()> {
     render::render_app(&mut app, &mut canvas);
     canvas.save_png(&out_dir.join("04-collection-split.png"))?;
 
-    // 5. Game Detail Screen (with Play SNES button!)
+    // 5. Game Detail Screen (with Play SNES button + Screenshots Strip!)
     if let Some(game) = app.store.recent_games(1).into_iter().next() {
         app.push_game_detail(game.clone());
         render::render_app(&mut app, &mut canvas);
         canvas.save_png(&out_dir.join("05-game-detail.png"))?;
 
-        // 6. Launch Picker Modal (Chrono Trigger SNES + NDS)
-        app.open_launch_picker(game.clone());
+        // 6. Fullscreen Game Screenshots Lightbox
+        app.open_media_gallery(game.clone(), 0);
         render::render_app(&mut app, &mut canvas);
-        canvas.save_png(&out_dir.join("06-launch-picker.png"))?;
+        canvas.save_png(&out_dir.join("06-game-screenshots.png"))?;
         app.modal = None;
 
-        // 7. Quick Manage Modal
+        // 7. Launch Picker Modal (Chrono Trigger SNES + NDS)
+        app.open_launch_picker(game.clone());
+        render::render_app(&mut app, &mut canvas);
+        canvas.save_png(&out_dir.join("07-launch-picker.png"))?;
+        app.modal = None;
+
+        // 8. Quick Manage Modal
         app.stack.pop();
         app.config.grid_view = true;
         app.open_quick_manage(game, Some("list-gba-gems".into()));
         render::render_app(&mut app, &mut canvas);
-        canvas.save_png(&out_dir.join("07-quick-manage.png"))?;
+        canvas.save_png(&out_dir.join("08-quick-manage.png"))?;
         app.modal = None;
     }
-
-    // 8. Settings (Text Size, Swap A/B, Local ROMs)
-    app.set_tab(Tab::Settings);
-    app.settings_selected = 1;
-    render::render_app(&mut app, &mut canvas);
-    canvas.save_png(&out_dir.join("08-settings.png"))?;
 
     // 9. Discover Catalog
     app.set_tab(Tab::Discover);
@@ -273,7 +284,12 @@ fn render_demo_screenshots(out_dir: &PathBuf) -> Result<()> {
     render::render_app(&mut app, &mut canvas);
     canvas.save_png(&out_dir.join("09-discover.png"))?;
 
-    // 10. Built-in On-Screen Keyboard
+    // 10. Settings & On-Screen Keyboard
+    app.set_tab(Tab::Settings);
+    app.settings_selected = 1;
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("10-settings.png"))?;
+
     app.open_osk(
         "Search Catalog",
         "Type game title...",
@@ -282,13 +298,417 @@ fn render_demo_screenshots(out_dir: &PathBuf) -> Result<()> {
         OskTarget::CatalogSearch,
     );
     render::render_app(&mut app, &mut canvas);
-    canvas.save_png(&out_dir.join("10-osk.png"))?;
+    canvas.save_png(&out_dir.join("11-osk.png"))?;
     app.modal = None;
 
     println!(
-        "Saved 10 Large-Text & Launcher screenshots to {}",
+        "Saved 11 Large-Text & Launcher screenshots to {}",
         out_dir.display()
     );
+    Ok(())
+}
+
+/// Renders public-safe screenshots using REAL IGDB games, REAL cover art, and REAL gameplay screenshots!
+fn render_live_showcase_screenshots(out_dir: &PathBuf) -> Result<()> {
+    use model::{
+        AccountInfo, Game, LibraryEntry, LibraryList, LibraryPayload, LibraryStore, SearchFilter,
+    };
+
+    std::fs::create_dir_all(out_dir)?;
+    let (live_cfg, _) = config::AppConfig::load();
+    let client = api::ApiClient::new(live_cfg.normalized_server_url(), live_cfg.api_key.clone());
+
+    let titles = [
+        "Chrono Trigger",
+        "Super Metroid",
+        "The Legend of Zelda: The Minish Cap",
+        "Castlevania: Aria of Sorrow",
+        "Metroid Fusion",
+        "Advance Wars",
+        "Celeste",
+        "Hollow Knight",
+        "Final Fantasy VI",
+    ];
+
+    let mut real_games: Vec<Game> = Vec::new();
+    for title in titles {
+        let res = client.search_games(&SearchFilter {
+            search: Some(title.into()),
+            limit: Some(5),
+            ..Default::default()
+        })?;
+        let chosen = res
+            .games
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(title) && g.cover_url.is_some())
+            .or_else(|| res.games.iter().find(|g| g.cover_url.is_some()))
+            .cloned();
+        if let Some(g) = chosen {
+            println!("Fetched real game: {} (id={})", g.name, g.id);
+            real_games.push(g);
+        }
+    }
+    if real_games.len() < 6 {
+        return Err(anyhow!("Expected at least 6 real IGDB games for showcase"));
+    }
+
+    let mut app = App::new(true);
+    // Keep Settings 100% sanitized for public repo (no personal email or API key!)
+    app.config.api_key.clear();
+    app.config.demo_mode = false;
+    app.config.large_text = true;
+    app.conn = app::ConnectionState::Online;
+    app.toast = None;
+
+    let entry = |g: &Game,
+                 added: &str,
+                 started: Option<&str>,
+                 completed: Option<&str>,
+                 finished: bool,
+                 rating: Option<i32>,
+                 review: Option<&str>| LibraryEntry {
+        source: g.source.clone(),
+        game_id: g.id,
+        added_at: added.into(),
+        started_on: started.map(str::to_string),
+        completed_on: completed.map(str::to_string),
+        finished,
+        personal_rating: rating,
+        review_text: review.map(str::to_string),
+        game: Some(g.clone()),
+    };
+
+    let payload = LibraryPayload {
+        account: AccountInfo {
+            id: "showcase".into(),
+            email: Some("player@rocknix.local".into()),
+        },
+        scope: Some("write".into()),
+        lists: vec![
+            LibraryList {
+                id: "list-bookmarked".into(),
+                name: "Bookmarked".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(&real_games[7], "2026-12-22T18:00:00Z", None, None, false, None, None),
+                    entry(&real_games[8], "2026-12-21T18:00:00Z", None, None, false, None, None),
+                ],
+            },
+            LibraryList {
+                id: "list-backlog".into(),
+                name: "Backlog".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(&real_games[5], "2026-12-20T18:00:00Z", None, None, false, None, None),
+                    entry(&real_games[8], "2026-12-18T18:00:00Z", None, None, false, None, None),
+                ],
+            },
+            LibraryList {
+                id: "list-playing".into(),
+                name: "Playing".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![entry(
+                    &real_games[2],
+                    "2026-12-23T18:00:00Z",
+                    Some("2026-12-20"),
+                    None,
+                    false,
+                    None,
+                    None,
+                )],
+            },
+            LibraryList {
+                id: "list-library".into(),
+                name: "In Library".into(),
+                pinned: false,
+                built_in: true,
+                entries: real_games
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        entry(
+                            g,
+                            &format!("2026-12-{:02}T12:00:00Z", 24 - i),
+                            if i <= 4 { Some("2026-10-01") } else { None },
+                            if i <= 1 || i == 3 {
+                                Some("2026-11-18")
+                            } else {
+                                None
+                            },
+                            i <= 1 || i == 3,
+                            None,
+                            None,
+                        )
+                    })
+                    .collect(),
+            },
+            LibraryList {
+                id: "list-played".into(),
+                name: "Played".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(
+                        &real_games[0],
+                        "2026-12-24T12:00:00Z",
+                        Some("2026-11-01"),
+                        Some("2026-11-18"),
+                        true,
+                        Some(10),
+                        Some("Still the gold standard for JRPG pacing. Looks razor-sharp on the RG35XXSP 4:3 IPS screen."),
+                    ),
+                    entry(
+                        &real_games[1],
+                        "2026-12-23T12:00:00Z",
+                        Some("2026-10-05"),
+                        Some("2026-10-12"),
+                        true,
+                        Some(10),
+                        Some("Unmatched atmosphere and level design."),
+                    ),
+                    entry(
+                        &real_games[3],
+                        "2026-12-22T12:00:00Z",
+                        Some("2026-09-02"),
+                        Some("2026-09-14"),
+                        true,
+                        Some(9),
+                        Some("Best GBA Castlevania."),
+                    ),
+                    entry(
+                        &real_games[4],
+                        "2026-12-21T12:00:00Z",
+                        Some("2026-08-10"),
+                        Some("2026-08-15"),
+                        true,
+                        Some(9),
+                        None,
+                    ),
+                    entry(
+                        &real_games[6],
+                        "2026-12-20T12:00:00Z",
+                        Some("2026-07-01"),
+                        Some("2026-07-22"),
+                        true,
+                        Some(9),
+                        None,
+                    ),
+                ],
+            },
+            LibraryList {
+                id: "list-finished".into(),
+                name: "Finished".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(&real_games[0], "2026-11-18T12:00:00Z", Some("2026-11-01"), Some("2026-11-18"), true, None, None),
+                    entry(&real_games[1], "2026-10-12T12:00:00Z", Some("2026-10-05"), Some("2026-10-12"), true, None, None),
+                    entry(&real_games[3], "2026-09-14T12:00:00Z", Some("2026-09-02"), Some("2026-09-14"), true, None, None),
+                    entry(&real_games[6], "2026-07-22T12:00:00Z", Some("2026-07-01"), Some("2026-07-22"), true, None, None),
+                ],
+            },
+            LibraryList {
+                id: "list-rgsp".into(),
+                name: "RG35XXSP Gems".into(),
+                pinned: true,
+                built_in: false,
+                entries: vec![
+                    entry(&real_games[2], "2026-12-20T12:00:00Z", Some("2026-12-20"), None, false, None, None),
+                    entry(&real_games[3], "2026-12-19T12:00:00Z", None, None, true, None, None),
+                    entry(&real_games[4], "2026-12-18T12:00:00Z", None, None, true, None, None),
+                    entry(&real_games[5], "2026-12-17T12:00:00Z", None, None, false, None, None),
+                ],
+            },
+            LibraryList {
+                id: "list-flights".into(),
+                name: "Flight Picks".into(),
+                pinned: true,
+                built_in: false,
+                entries: vec![
+                    entry(&real_games[0], "2026-12-16T12:00:00Z", None, None, true, None, None),
+                    entry(&real_games[6], "2026-12-15T12:00:00Z", None, None, true, None, None),
+                ],
+            },
+        ],
+    };
+
+    app.store = LibraryStore::from_payload(payload);
+    app.discover_results = real_games.clone();
+    app.discover_total = real_games.len();
+
+    // Fetch real IGDB screenshots for featured game (Chrono Trigger)
+    let featured = real_games[0].clone();
+    let media = client.fetch_game_media(featured.id, &featured.source)?;
+    println!(
+        "Fetched {} real IGDB screenshots/artworks for {}",
+        media.len(),
+        featured.name
+    );
+    app.media_cache.insert(featured.key(), media.clone());
+
+    // Populate realistic mock local ROMs so Play badges & Launch Picker show up!
+    let mock_roms = vec![
+        mock_rom(
+            "/storage/roms/snes/Chrono Trigger (USA).sfc",
+            "snes",
+            "SNES",
+            "retroarch",
+            "snes9x",
+        ),
+        mock_rom(
+            "/storage/roms/nds/Chrono Trigger (USA) (En,Fr).nds",
+            "nds",
+            "NDS",
+            "retroarch",
+            "melonds",
+        ),
+        mock_rom(
+            "/storage/roms/snes/Super Metroid (Japan, USA).sfc",
+            "snes",
+            "SNES",
+            "retroarch",
+            "snes9x",
+        ),
+        mock_rom(
+            "/storage/roms/gba/The Legend of Zelda - The Minish Cap (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/gba/Castlevania - Aria of Sorrow (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/gba/Metroid Fusion (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/gba/Advance Wars (USA).gba",
+            "gba",
+            "GBA",
+            "retroarch",
+            "mgba",
+        ),
+        mock_rom(
+            "/storage/roms/ports/Celeste.sh",
+            "ports",
+            "PORT",
+            "portmaster",
+            "portmaster",
+        ),
+    ];
+    app.rom_index = RomIndex::from_roms(mock_roms, 4);
+
+    // Pre-fetch ALL real IGDB covers and gameplay screenshots before rendering PNGs
+    for g in &real_games {
+        if let Some(u) = app.cover_url_for(g) {
+            let _ = app.images.get(&u);
+        }
+    }
+    for m in media.iter().take(4) {
+        if let Some(u) = m.thumb_url() {
+            let _ = app.images.get_media(&u);
+        }
+        if let Some(u) = m.full_url() {
+            let _ = app.images.get_media(&u);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.images.has_pending() && Instant::now() < deadline {
+        app.images.poll();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    app.images.poll();
+
+    let mut canvas = Canvas::new();
+
+    // 1. Home
+    app.set_tab(Tab::Home);
+    app.home_row = 0;
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("01-home.png"))?;
+
+    // 2. Lists
+    app.set_tab(Tab::Lists);
+    app.lists_selected = 6;
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("02-lists.png"))?;
+
+    // 3. Collection Cover Grid (3-col Large Text + Real Box Art + Play Badges)
+    app.config.grid_view = true;
+    app.open_list("list-library".into());
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("03-collection-grid.png"))?;
+
+    // 4. Collection Split List View
+    app.config.grid_view = false;
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("04-collection-split.png"))?;
+
+    // 5. Game Detail Screen with Real Cover + Real Screenshots Strip!
+    app.push_game_detail(featured.clone());
+    if let Some(app::Screen::GameDetail { section, .. }) = app.stack.last_mut() {
+        *section = 3; // highlight the real IGDB screenshot strip!
+    }
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("05-game-detail.png"))?;
+
+    // 6. Fullscreen Real IGDB Screenshot Lightbox!
+    app.open_media_gallery(featured.clone(), 0);
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("06-game-screenshots.png"))?;
+    app.modal = None;
+
+    // 7. Launch Picker Modal
+    app.open_launch_picker(featured.clone());
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("07-launch-picker.png"))?;
+    app.modal = None;
+
+    // 8. Quick Manage Modal
+    app.stack.pop();
+    app.config.grid_view = true;
+    app.open_quick_manage(featured, Some("list-rgsp".into()));
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("08-quick-manage.png"))?;
+    app.modal = None;
+
+    // 9. Discover Catalog
+    app.set_tab(Tab::Discover);
+    app.discover_selected = 1;
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("09-discover.png"))?;
+
+    // 10. Settings (Clean, zero personal API key!)
+    app.set_tab(Tab::Settings);
+    app.settings_selected = 1;
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("10-settings.png"))?;
+
+    // 11. On-Screen Keyboard
+    app.open_osk(
+        "Search Catalog",
+        "Type game title...",
+        "Metroid",
+        80,
+        OskTarget::CatalogSearch,
+    );
+    render::render_app(&mut app, &mut canvas);
+    canvas.save_png(&out_dir.join("11-osk.png"))?;
+    app.modal = None;
+
+    println!("Saved 11 real-art screenshots to {}", out_dir.display());
     Ok(())
 }
 

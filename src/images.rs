@@ -23,6 +23,11 @@ pub const BACKDROP_W: u32 = 160;
 pub const BACKDROP_H: u32 = 120;
 
 const MAX_IN_MEMORY_COVERS: usize = 96;
+const MAX_IN_MEMORY_MEDIA: usize = 24;
+pub const MEDIA_THUMB_W: u32 = 136;
+pub const MEDIA_THUMB_H: u32 = 76;
+pub const MEDIA_FULL_MAX_W: u32 = 604;
+pub const MEDIA_FULL_MAX_H: u32 = 356;
 
 #[derive(Clone)]
 pub struct CoverBundle {
@@ -34,63 +39,97 @@ pub struct CoverBundle {
     pub accent: [u8; 3],
 }
 
-struct ImageResult {
-    url: String,
-    bundle: Option<CoverBundle>,
+#[derive(Clone)]
+pub struct MediaBundle {
+    pub thumb: Arc<Pixmap>,
+    pub full: Arc<Pixmap>,
+}
+
+enum FetchJob {
+    Cover(String),
+    Media(String),
+}
+
+enum FetchResult {
+    Cover {
+        url: String,
+        bundle: Option<CoverBundle>,
+    },
+    Media {
+        url: String,
+        bundle: Option<MediaBundle>,
+    },
 }
 
 pub struct ImageCache {
     cache_dir: PathBuf,
+    media_dir: PathBuf,
     loaded: HashMap<String, CoverBundle>,
     lru: VecDeque<String>,
+    media_loaded: HashMap<String, MediaBundle>,
+    media_lru: VecDeque<String>,
     pending: HashSet<String>,
     failed: HashSet<String>,
-    job_tx: Sender<String>,
-    res_rx: Receiver<ImageResult>,
+    job_tx: Sender<FetchJob>,
+    res_rx: Receiver<FetchResult>,
 }
 
 impl ImageCache {
     pub fn new(cache_dir: PathBuf) -> Self {
         let covers_dir = cache_dir.join("covers");
+        let media_dir = cache_dir.join("media");
         let _ = fs::create_dir_all(&covers_dir);
+        let _ = fs::create_dir_all(&media_dir);
 
-        let (job_tx, job_rx) = mpsc::channel::<String>();
-        let (res_tx, res_rx) = mpsc::channel::<ImageResult>();
+        let (job_tx, job_rx) = mpsc::channel::<FetchJob>();
+        let (res_tx, res_rx) = mpsc::channel::<FetchResult>();
         let shared_rx = Arc::new(Mutex::new(job_rx));
 
-        // 4 worker threads so cover grids populate swiftly on Wi-Fi without blocking UI
+        // 4 worker threads so cover grids & screenshots populate swiftly on Wi-Fi without blocking UI
         for _ in 0..4 {
             let rx = Arc::clone(&shared_rx);
             let tx = res_tx.clone();
-            let dir = covers_dir.clone();
+            let cdir = covers_dir.clone();
+            let mdir = media_dir.clone();
             thread::spawn(move || {
                 let agent = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(6))
                     .timeout_read(Duration::from_secs(12))
-                    .user_agent("GameList-ROCKNIX/0.1")
+                    .user_agent("GameList-ROCKNIX/0.2")
                     .build();
 
                 loop {
-                    let url = {
+                    let job = {
                         let guard = match rx.lock() {
                             Ok(g) => g,
                             Err(_) => break,
                         };
                         match guard.recv() {
-                            Ok(u) => u,
+                            Ok(j) => j,
                             Err(_) => break,
                         }
                     };
-                    let bundle = load_or_fetch_cover(&agent, &dir, &url);
-                    let _ = tx.send(ImageResult { url, bundle });
+                    match job {
+                        FetchJob::Cover(url) => {
+                            let bundle = load_or_fetch_cover(&agent, &cdir, &url);
+                            let _ = tx.send(FetchResult::Cover { url, bundle });
+                        }
+                        FetchJob::Media(url) => {
+                            let bundle = load_or_fetch_media(&agent, &mdir, &url);
+                            let _ = tx.send(FetchResult::Media { url, bundle });
+                        }
+                    }
                 }
             });
         }
 
         Self {
             cache_dir: covers_dir,
+            media_dir,
             loaded: HashMap::new(),
             lru: VecDeque::new(),
+            media_loaded: HashMap::new(),
+            media_lru: VecDeque::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
             job_tx,
@@ -101,15 +140,32 @@ impl ImageCache {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok(res) = self.res_rx.try_recv() {
-            self.pending.remove(&res.url);
-            if let Some(bundle) = res.bundle {
-                self.insert(res.url, bundle);
-                changed = true;
-            } else {
-                self.failed.insert(res.url);
+            match res {
+                FetchResult::Cover { url, bundle } => {
+                    self.pending.remove(&url);
+                    if let Some(b) = bundle {
+                        self.insert(url, b);
+                        changed = true;
+                    } else {
+                        self.failed.insert(url);
+                    }
+                }
+                FetchResult::Media { url, bundle } => {
+                    self.pending.remove(&url);
+                    if let Some(b) = bundle {
+                        self.insert_media(url, b);
+                        changed = true;
+                    } else {
+                        self.failed.insert(url);
+                    }
+                }
             }
         }
         changed
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     fn insert(&mut self, url: String, bundle: CoverBundle) {
@@ -126,11 +182,24 @@ impl ImageCache {
         }
     }
 
+    fn insert_media(&mut self, url: String, bundle: MediaBundle) {
+        if !self.media_loaded.contains_key(&url) {
+            self.media_lru.push_back(url.clone());
+        }
+        self.media_loaded.insert(url, bundle);
+        while self.media_loaded.len() > MAX_IN_MEMORY_MEDIA {
+            if let Some(oldest) = self.media_lru.pop_front() {
+                self.media_loaded.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn get(&mut self, url: &str) -> Option<&CoverBundle> {
         if self.loaded.contains_key(url) {
             return self.loaded.get(url);
         }
-        // Generate procedural demo art synchronously so screenshots & demo mode render immediately
         if url.starts_with("demo://") {
             let bundle = generate_demo_cover(url);
             self.insert(url.to_string(), bundle);
@@ -138,7 +207,23 @@ impl ImageCache {
         }
         if !self.pending.contains(url) && !self.failed.contains(url) {
             self.pending.insert(url.to_string());
-            let _ = self.job_tx.send(url.to_string());
+            let _ = self.job_tx.send(FetchJob::Cover(url.to_string()));
+        }
+        None
+    }
+
+    pub fn get_media(&mut self, url: &str) -> Option<&MediaBundle> {
+        if self.media_loaded.contains_key(url) {
+            return self.media_loaded.get(url);
+        }
+        if url.starts_with("demo-shot://") {
+            let bundle = generate_demo_media(url);
+            self.insert_media(url.to_string(), bundle);
+            return self.media_loaded.get(url);
+        }
+        if !self.pending.contains(url) && !self.failed.contains(url) {
+            self.pending.insert(url.to_string());
+            let _ = self.job_tx.send(FetchJob::Media(url.to_string()));
         }
         None
     }
@@ -146,12 +231,16 @@ impl ImageCache {
     pub fn clear_disk_cache(&mut self) -> usize {
         self.loaded.clear();
         self.lru.clear();
+        self.media_loaded.clear();
+        self.media_lru.clear();
         self.failed.clear();
         let mut removed = 0;
-        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
-            for e in entries.flatten() {
-                if fs::remove_file(e.path()).is_ok() {
-                    removed += 1;
+        for dir in [&self.cache_dir, &self.media_dir] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    if fs::remove_file(e.path()).is_ok() {
+                        removed += 1;
+                    }
                 }
             }
         }
@@ -161,12 +250,14 @@ impl ImageCache {
     pub fn disk_cache_stats(&self) -> (usize, u64) {
         let mut count = 0usize;
         let mut bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
-            for e in entries.flatten() {
-                if let Ok(meta) = e.metadata() {
-                    if meta.is_file() {
-                        count += 1;
-                        bytes += meta.len();
+        for dir in [&self.cache_dir, &self.media_dir] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    if let Ok(meta) = e.metadata() {
+                        if meta.is_file() {
+                            count += 1;
+                            bytes += meta.len();
+                        }
                     }
                 }
             }
@@ -186,23 +277,100 @@ fn load_or_fetch_cover(agent: &ureq::Agent, dir: &Path, url: &str) -> Option<Cov
         return Some(generate_demo_cover(url));
     }
 
-    let path = dir.join(cache_filename(url));
-    let raw_bytes = if let Ok(bytes) = fs::read(&path) {
-        bytes
-    } else {
-        let resp = agent.get(url).call().ok()?;
-        let mut buf = Vec::new();
-        let mut reader = resp.into_reader();
-        std::io::Read::read_to_end(&mut reader, &mut buf).ok()?;
-        if buf.len() > 8 * 1024 * 1024 {
-            return None;
-        }
-        let _ = fs::write(&path, &buf);
-        buf
-    };
-
+    let raw_bytes = fetch_cached_bytes(agent, dir, url)?;
     let img = image::load_from_memory(&raw_bytes).ok()?;
     Some(build_bundle_from_image(&img))
+}
+
+fn load_or_fetch_media(agent: &ureq::Agent, dir: &Path, url: &str) -> Option<MediaBundle> {
+    if url.starts_with("demo-shot://") {
+        return Some(generate_demo_media(url));
+    }
+
+    let raw_bytes = fetch_cached_bytes(agent, dir, url)?;
+    let img = image::load_from_memory(&raw_bytes).ok()?;
+    Some(build_media_from_image(&img))
+}
+
+fn fetch_cached_bytes(agent: &ureq::Agent, dir: &Path, url: &str) -> Option<Vec<u8>> {
+    let path = dir.join(cache_filename(url));
+    if let Ok(bytes) = fs::read(&path) {
+        return Some(bytes);
+    }
+    let resp = agent.get(url).call().ok()?;
+    let mut buf = Vec::new();
+    let mut reader = resp.into_reader();
+    std::io::Read::read_to_end(&mut reader, &mut buf).ok()?;
+    if buf.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let _ = fs::write(&path, &buf);
+    Some(buf)
+}
+
+fn build_media_from_image(img: &DynamicImage) -> MediaBundle {
+    let thumb_rgba = resize_cover_crop(img, MEDIA_THUMB_W, MEDIA_THUMB_H);
+    let full_rgba = img
+        .resize(MEDIA_FULL_MAX_W, MEDIA_FULL_MAX_H, FilterType::Triangle)
+        .to_rgba8();
+    MediaBundle {
+        thumb: Arc::new(rgba_to_pixmap(&thumb_rgba)),
+        full: Arc::new(rgba_to_pixmap(&full_rgba)),
+    }
+}
+
+fn generate_demo_media(url: &str) -> MediaBundle {
+    let slug = url.strip_prefix("demo-shot://").unwrap_or("1");
+    let (c1, c2, c3) = match slug {
+        "1" => ([22, 34, 88], [218, 118, 44], [255, 224, 102]),
+        "2" => ([16, 62, 54], [48, 168, 128], [218, 255, 168]),
+        _ => ([44, 22, 74], [156, 64, 148], [134, 224, 255]),
+    };
+    let mut pm = Pixmap::new(MEDIA_FULL_MAX_W, MEDIA_FULL_MAX_H).unwrap();
+    let w = MEDIA_FULL_MAX_W as f32;
+    let h = MEDIA_FULL_MAX_H as f32;
+    let paint = Paint {
+        shader: LinearGradient::new(
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(w, h),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(c1[0], c1[1], c1[2], 255)),
+                GradientStop::new(0.7, Color::from_rgba8(c2[0], c2[1], c2[2], 255)),
+                GradientStop::new(1.0, Color::from_rgba8(14, 14, 22, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .unwrap(),
+        ..Paint::default()
+    };
+    pm.fill_rect(
+        Rect::from_xywh(0.0, 0.0, w, h).unwrap(),
+        &paint,
+        Transform::identity(),
+        None,
+    );
+    let mut acc = Paint::default();
+    acc.set_color_rgba8(c3[0], c3[1], c3[2], 180);
+    acc.anti_alias = true;
+    if let Some(c) = PathBuilder::from_circle(w * 0.5, h * 0.45, 58.0) {
+        pm.fill_path(
+            &c,
+            &acc,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let mut rgba = RgbaImage::new(MEDIA_FULL_MAX_W, MEDIA_FULL_MAX_H);
+    let src = pm.data();
+    for (i, px) in rgba.pixels_mut().enumerate() {
+        px[0] = src[i * 4];
+        px[1] = src[i * 4 + 1];
+        px[2] = src[i * 4 + 2];
+        px[3] = 255;
+    }
+    build_media_from_image(&DynamicImage::ImageRgba8(rgba))
 }
 
 fn build_bundle_from_image(img: &DynamicImage) -> CoverBundle {

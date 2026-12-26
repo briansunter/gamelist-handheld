@@ -1,13 +1,15 @@
 use crate::api::{load_cached_library, ApiCommand, ApiEvent, ApiWorker};
 use crate::config::AppConfig;
-use crate::demo::{demo_library_payload, demo_search};
+use crate::demo::{demo_library_payload, demo_media_for, demo_search};
 use crate::images::ImageCache;
 use crate::input::{Button, InputEvent};
 use crate::model::{
-    today_iso, Game, GameKey, LibraryStore, ListSort, PadTone, SearchFilter, StatusPayload,
+    today_iso, Game, GameKey, GameMediaItem, LibraryStore, ListSort, PadTone, SearchFilter,
+    StatusPayload,
 };
 use crate::osk::{OnScreenKeyboard, OskAction};
 use crate::roms::{write_launch_handoff, LocalRom, RomIndex, RomMatch};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -138,10 +140,11 @@ pub enum Screen {
     },
     GameDetail {
         game: Game,
-        section: usize, // 0=Pad, 1=Rating, 2=Actions (Play/Progress/Lists/Review), 3=Summary/Review
-        pad_col: usize,
+        section: usize, // 0=Pad(6), 1=Rating, 2=Actions (Play/Shots/Lists/Review), 3=MediaStrip/About
+        pad_col: usize, // 0..6
         rating_col: usize, // 0=Clear, 1..=11 -> rating 0..=10
-        action_col: usize, // 0=Play/Find ROM, 1=Progress(Start/Finish), 2=Custom Lists, 3=Review
+        action_col: usize, // 0=Play/Find ROM, 1=Screenshots/Progress, 2=Custom Lists, 3=Review
+        media_col: usize, // selected screenshot thumbnail index
     },
 }
 
@@ -199,6 +202,11 @@ pub enum Modal {
         text: String,
         scroll_line: usize,
     },
+    MediaGallery {
+        game: Game,
+        items: Vec<GameMediaItem>,
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +232,8 @@ pub struct App {
     pub worker: ApiWorker,
     pub rom_index: RomIndex,
     rom_scan_rx: Option<Receiver<RomIndex>>,
+    pub media_cache: HashMap<GameKey, Vec<GameMediaItem>>,
+    pub media_loading: HashSet<GameKey>,
     pub conn: ConnectionState,
     pub status: Option<StatusPayload>,
     pub sync_in_flight: bool,
@@ -311,6 +321,8 @@ impl App {
             worker,
             rom_index: RomIndex::default(),
             rom_scan_rx,
+            media_cache: HashMap::new(),
+            media_loading: HashSet::new(),
             conn,
             status: None,
             sync_in_flight: false,
@@ -486,6 +498,10 @@ impl App {
                     }
                 }
             }
+            ApiEvent::MediaLoaded { key, items } => {
+                self.media_loading.remove(&key);
+                self.media_cache.insert(key, items);
+            }
             ApiEvent::MutationDone {
                 message,
                 need_resync,
@@ -541,6 +557,48 @@ impl App {
         self.worker.send(ApiCommand::SearchCatalog {
             request_id: self.discover_req_id,
             filter,
+        });
+    }
+
+    pub fn ensure_media_loaded(&mut self, game: &Game) {
+        let key = game.key();
+        if self.media_cache.contains_key(&key) || self.media_loading.contains(&key) {
+            return;
+        }
+        if self.config.demo_mode {
+            self.media_cache.insert(key, demo_media_for(game));
+            return;
+        }
+        self.media_loading.insert(key);
+        self.worker.send(ApiCommand::FetchGameMedia {
+            game_id: game.id,
+            source: game.source.clone(),
+        });
+    }
+
+    pub fn media_for(&self, key: &GameKey) -> &[GameMediaItem] {
+        self.media_cache
+            .get(key)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn open_media_gallery(&mut self, game: Game, start_idx: usize) {
+        self.ensure_media_loaded(&game);
+        let items = self.media_for(&game.key()).to_vec();
+        if items.is_empty() {
+            if self.media_loading.contains(&game.key()) {
+                self.notify("Loading screenshots...", false);
+            } else {
+                self.notify("No screenshots available for this game", false);
+            }
+            return;
+        }
+        let idx = start_idx.min(items.len() - 1);
+        self.modal = Some(Modal::MediaGallery {
+            game,
+            items,
+            index: idx,
         });
     }
 
@@ -686,19 +744,19 @@ impl App {
                 from_list_id,
                 selected,
             } => {
-                // 0=Play/Find ROM, 1..=4 Pad toggles, 5=Rating, 6=Custom Lists, 7=Open Details, 8=(optional Remove)
+                // 0=Play/Find ROM, 1..=6 Pad toggles (6-item Pad), 7=Rating, 8=Screenshots, 9=Custom Lists, 10=Details, 11=(optional Remove)
                 let has_remove = from_list_id
                     .as_deref()
                     .and_then(|id| self.store.list_by_id(id))
                     .map(|l| !l.built_in)
                     .unwrap_or(false);
-                let total = if has_remove { 9 } else { 8 };
+                let total = if has_remove { 12 } else { 11 };
 
                 match btn {
                     Button::Up => *selected = (*selected + total - 1) % total,
                     Button::Down => *selected = (*selected + 1) % total,
                     Button::B | Button::X => return,
-                    Button::Left if *selected == 5 => {
+                    Button::Left if *selected == 7 => {
                         let cur = self.store.personal_for(&game.key()).rating;
                         let next = match cur {
                             None => Some(10),
@@ -707,7 +765,7 @@ impl App {
                         };
                         self.mutate_rating(game.clone(), next);
                     }
-                    Button::Right if *selected == 5 => {
+                    Button::Right if *selected == 7 => {
                         let cur = self.store.personal_for(&game.key()).rating;
                         let next = match cur {
                             None => Some(7),
@@ -721,11 +779,11 @@ impl App {
                             self.open_launch_picker(game.clone());
                             return;
                         }
-                        1..=4 => {
+                        1..=6 => {
                             let tone = PadTone::ALL[*selected - 1];
                             self.toggle_pad(game.clone(), tone);
                         }
-                        5 => {
+                        7 => {
                             let cur = self.store.personal_for(&game.key()).rating;
                             let next = match cur {
                                 None => Some(8),
@@ -734,18 +792,22 @@ impl App {
                             };
                             self.mutate_rating(game.clone(), next);
                         }
-                        6 => {
+                        8 => {
+                            self.open_media_gallery(game.clone(), 0);
+                            return;
+                        }
+                        9 => {
                             self.modal = Some(Modal::CustomLists {
                                 game: game.clone(),
                                 selected: 0,
                             });
                             return;
                         }
-                        7 => {
+                        10 => {
                             self.push_game_detail(game.clone());
                             return;
                         }
-                        8 if has_remove => {
+                        11 if has_remove => {
                             if let Some(lid) = from_list_id.clone() {
                                 self.mutate_remove_from_list(lid, game.clone());
                             }
@@ -901,6 +963,26 @@ impl App {
                     self.modal = Some(modal);
                 }
             },
+            Modal::MediaGallery { items, index, .. } => {
+                if items.is_empty() {
+                    return;
+                }
+                let n = items.len();
+                match btn {
+                    Button::Left | Button::L1 | Button::L2 => {
+                        *index = (*index + n - 1) % n;
+                        self.modal = Some(modal);
+                    }
+                    Button::Right | Button::R1 | Button::R2 => {
+                        *index = (*index + 1) % n;
+                        self.modal = Some(modal);
+                    }
+                    Button::B | Button::A => {}
+                    _ => {
+                        self.modal = Some(modal);
+                    }
+                }
+            }
         }
     }
 
@@ -1060,18 +1142,19 @@ impl App {
         let custom_count = self.store.home_collections().len();
         let recent_cols = self.grid_cols();
         let recent_count = self.store.recent_games(recent_cols).len();
-        let row2_cols = (custom_count.min(3) + 1).min(4);
-        let row3_cols = recent_count.min(recent_cols);
+        let row3_cols = (custom_count.min(3) + 1).min(4);
+        let row4_cols = recent_count.min(recent_cols);
 
+        // Home rows: 0=Hero, 1=Pad row 1 (Bookmarked/Queued/Playing), 2=Pad row 2 (In Library/Played/Finished), 3=Collections, 4=Recent
         let cols_for_row = |r: usize| -> usize {
             match r {
                 0 => 1,
-                1 => 4,
-                2 => row2_cols.max(1),
-                _ => row3_cols.max(1),
+                1 | 2 => 3,
+                3 => row3_cols.max(1),
+                _ => row4_cols.max(1),
             }
         };
-        let max_row = if recent_count > 0 { 3 } else { 2 };
+        let max_row = if recent_count > 0 { 4 } else { 3 };
 
         match btn {
             Button::Up => {
@@ -1116,7 +1199,7 @@ impl App {
                         self.open_quick_manage(game, None);
                     }
                 }
-                3 => {
+                4 => {
                     let recent = self.store.recent_games(recent_cols);
                     if let Some(game) = recent.get(self.home_col).cloned() {
                         self.open_quick_manage(game, None);
@@ -1139,12 +1222,18 @@ impl App {
                     }
                 }
                 1 => {
-                    let tone = PadTone::ALL[self.home_col.min(3)];
+                    let tone = PadTone::ALL[self.home_col.min(2)];
                     if let Some(list) = self.store.list_by_tone(tone) {
                         self.open_list(list.id.clone());
                     }
                 }
                 2 => {
+                    let tone = PadTone::ALL[3 + self.home_col.min(2)];
+                    if let Some(list) = self.store.list_by_tone(tone) {
+                        self.open_list(list.id.clone());
+                    }
+                }
+                3 => {
                     let custom = self.store.home_collections();
                     if self.home_col < custom.len().min(3) {
                         let id = custom[self.home_col].id.clone();
@@ -1159,7 +1248,7 @@ impl App {
                         );
                     }
                 }
-                3 => {
+                4 => {
                     let recent = self.store.recent_games(recent_cols);
                     if let Some(game) = recent.get(self.home_col).cloned() {
                         self.push_game_detail(game);
@@ -1174,8 +1263,9 @@ impl App {
     fn update_home_scroll(&mut self) {
         self.home_target_scroll_y = match self.home_row {
             0 | 1 => 0.0,
-            2 => 116.0,
-            _ => 246.0,
+            2 => 68.0,
+            3 => 176.0,
+            _ => 320.0,
         };
     }
 
@@ -1632,7 +1722,7 @@ impl App {
     }
 
     fn handle_game_detail_button(&mut self, btn: Button) {
-        let (game, mut section, mut pad_col, mut rating_col, mut action_col) =
+        let (game, mut section, mut pad_col, mut rating_col, mut action_col, mut media_col) =
             match self.current_screen() {
                 Screen::GameDetail {
                     game,
@@ -1640,9 +1730,19 @@ impl App {
                     pad_col,
                     rating_col,
                     action_col,
-                } => (game.clone(), *section, *pad_col, *rating_col, *action_col),
+                    media_col,
+                } => (
+                    game.clone(),
+                    *section,
+                    *pad_col,
+                    *rating_col,
+                    *action_col,
+                    *media_col,
+                ),
                 _ => return,
             };
+
+        let media_count = self.media_for(&game.key()).len();
 
         match btn {
             Button::B => {
@@ -1651,6 +1751,10 @@ impl App {
             }
             Button::Start => {
                 self.open_launch_picker(game);
+                return;
+            }
+            Button::L1 | Button::R1 => {
+                self.open_media_gallery(game, media_col);
                 return;
             }
             Button::X => {
@@ -1673,26 +1777,42 @@ impl App {
                 return;
             }
             Button::Up => {
-                section = section.saturating_sub(1);
+                if section == 0 && pad_col >= 3 {
+                    pad_col -= 3;
+                } else {
+                    section = section.saturating_sub(1);
+                }
             }
             Button::Down => {
-                section = (section + 1).min(3);
+                if section == 0 && pad_col < 3 {
+                    pad_col += 3;
+                } else {
+                    section = (section + 1).min(3);
+                }
             }
             Button::Left => match section {
-                0 => pad_col = (pad_col + 3) % 4,
+                0 => pad_col = (pad_col + 5) % 6,
                 1 => rating_col = (rating_col + 11) % 12,
                 2 => action_col = (action_col + 3) % 4,
+                3 if media_count > 0 => {
+                    let visible = media_count.min(3);
+                    media_col = (media_col + visible - 1) % visible;
+                }
                 _ => {}
             },
             Button::Right => match section {
-                0 => pad_col = (pad_col + 1) % 4,
+                0 => pad_col = (pad_col + 1) % 6,
                 1 => rating_col = (rating_col + 1) % 12,
                 2 => action_col = (action_col + 1) % 4,
+                3 if media_count > 0 => {
+                    let visible = media_count.min(3);
+                    media_col = (media_col + 1) % visible;
+                }
                 _ => {}
             },
             Button::A => match section {
                 0 => {
-                    let tone = PadTone::ALL[pad_col];
+                    let tone = PadTone::ALL[pad_col.min(5)];
                     self.toggle_pad(game, tone);
                 }
                 1 => {
@@ -1711,8 +1831,10 @@ impl App {
                             return;
                         }
                         1 => {
-                            // Smart progress cycle: Start Today -> Mark Finished -> Undo Finish
-                            if st.finished {
+                            if media_count > 0 {
+                                self.open_media_gallery(game, media_col);
+                                return;
+                            } else if st.finished {
                                 self.mutate_progress(game, None, None, Some(false));
                             } else if st.started_on.is_some() {
                                 self.mutate_progress(
@@ -1730,33 +1852,36 @@ impl App {
                             return;
                         }
                         _ => {
-                            let cur = st.review_text.clone().unwrap_or_default();
-                            self.open_osk(
-                                format!("Review: {}", game.name),
-                                "Write your thoughts...",
-                                cur,
-                                280,
-                                OskTarget::EditReview {
-                                    game,
-                                    expected: st.review_text,
-                                },
-                            );
+                            let text = st
+                                .review_text
+                                .clone()
+                                .unwrap_or_else(|| game.summary.clone());
+                            self.modal = Some(Modal::ReviewViewer {
+                                game,
+                                text,
+                                scroll_line: 0,
+                            });
                             return;
                         }
                     }
                 }
                 3 => {
-                    let st = self.store.personal_for(&game.key());
-                    let text = st
-                        .review_text
-                        .clone()
-                        .unwrap_or_else(|| game.summary.clone());
-                    self.modal = Some(Modal::ReviewViewer {
-                        game,
-                        text,
-                        scroll_line: 0,
-                    });
-                    return;
+                    if media_count > 0 {
+                        self.open_media_gallery(game, media_col);
+                        return;
+                    } else {
+                        let st = self.store.personal_for(&game.key());
+                        let text = st
+                            .review_text
+                            .clone()
+                            .unwrap_or_else(|| game.summary.clone());
+                        self.modal = Some(Modal::ReviewViewer {
+                            game,
+                            text,
+                            scroll_line: 0,
+                        });
+                        return;
+                    }
                 }
                 _ => {}
             },
@@ -1768,6 +1893,7 @@ impl App {
             pad_col: pc,
             rating_col: rc,
             action_col: ac,
+            media_col: mc,
             ..
         }) = self.stack.last_mut()
         {
@@ -1775,6 +1901,7 @@ impl App {
             *pc = pad_col;
             *rc = rating_col;
             *ac = action_col;
+            *mc = media_col;
         }
     }
 
@@ -1828,12 +1955,12 @@ impl App {
     }
 
     pub fn push_game_detail(&mut self, game: Game) {
+        self.ensure_media_loaded(&game);
         let st = self.store.personal_for(&game.key());
         let rating_col = match st.rating {
             Some(r) => (r.clamp(0, 10) + 1) as usize,
             None => 9,
         };
-        // If a local ROM exists on the device, default focus to Section 2 Play button? Keep Section 0 (Pad) or 2!
         let has_rom = self.rom_index.best_match(&game).is_some();
         self.stack.push(Screen::GameDetail {
             game,
@@ -1841,10 +1968,12 @@ impl App {
             pad_col: 0,
             rating_col,
             action_col: 0,
+            media_col: 0,
         });
     }
 
     pub fn open_quick_manage(&mut self, game: Game, from_list_id: Option<String>) {
+        self.ensure_media_loaded(&game);
         self.modal = Some(Modal::QuickManage {
             game,
             from_list_id,

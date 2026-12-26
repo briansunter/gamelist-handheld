@@ -1,5 +1,6 @@
 use crate::model::{
-    today_iso, Game, LibraryPayload, ProgressResponse, SearchFilter, SearchResult, StatusPayload,
+    today_iso, Game, GameKey, GameMediaItem, LibraryPayload, ProgressResponse, SearchFilter,
+    SearchResult, StatusPayload,
 };
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -96,6 +97,18 @@ impl ApiClient {
             .map_err(Self::decode_error)?;
         resp.into_json::<SearchResult>()
             .context("parsing /api/games/search")
+    }
+
+    pub fn fetch_game_media(&self, game_id: i64, source: &str) -> Result<Vec<GameMediaItem>> {
+        let path = format!("/api/games/{game_id}/media?source={}", encode_seg(source));
+        let resp = self
+            .apply_headers(self.agent.get(&self.url(&path)))
+            .call()
+            .map_err(Self::decode_error)?;
+        let items = resp
+            .into_json::<Vec<GameMediaItem>>()
+            .context("parsing /api/games/:id/media")?;
+        Ok(items.into_iter().filter(|m| m.is_image()).collect())
     }
 
     pub fn create_list(&self, name: &str) -> Result<String> {
@@ -262,6 +275,10 @@ pub enum ApiCommand {
         request_id: u64,
         filter: SearchFilter,
     },
+    FetchGameMedia {
+        game_id: i64,
+        source: String,
+    },
     AddGame {
         list_id: String,
         game: Game,
@@ -315,6 +332,10 @@ pub enum ApiEvent {
         request_id: u64,
         result: Result<SearchResult, String>,
     },
+    MediaLoaded {
+        key: GameKey,
+        items: Vec<GameMediaItem>,
+    },
     MutationDone {
         message: String,
         need_resync: bool,
@@ -362,6 +383,18 @@ impl ApiWorker {
                         let _ = evt_tx.send(ApiEvent::SearchCompleted {
                             request_id,
                             result: res,
+                        });
+                    }
+                    ApiCommand::FetchGameMedia { game_id, source } => {
+                        let items = client
+                            .fetch_game_media(game_id, &source)
+                            .unwrap_or_default();
+                        let _ = evt_tx.send(ApiEvent::MediaLoaded {
+                            key: GameKey {
+                                source,
+                                id: game_id,
+                            },
+                            items,
                         });
                     }
                     ApiCommand::AddGame { list_id, game } => {

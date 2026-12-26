@@ -4,15 +4,19 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PadTone {
+    Bookmarked,
     Queued,
+    Playing,
     Owned,
     Played,
     Finished,
 }
 
 impl PadTone {
-    pub const ALL: [PadTone; 4] = [
+    pub const ALL: [PadTone; 6] = [
+        PadTone::Bookmarked,
         PadTone::Queued,
+        PadTone::Playing,
         PadTone::Owned,
         PadTone::Played,
         PadTone::Finished,
@@ -20,7 +24,9 @@ impl PadTone {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            PadTone::Bookmarked => "Bookmarked",
             PadTone::Queued => "Queued",
+            PadTone::Playing => "Playing",
             PadTone::Owned => "In Library",
             PadTone::Played => "Played",
             PadTone::Finished => "Finished",
@@ -29,7 +35,9 @@ impl PadTone {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            PadTone::Bookmarked => "SAVED",
             PadTone::Queued => "QUEUED",
+            PadTone::Playing => "PLAYING",
             PadTone::Owned => "LIBRARY",
             PadTone::Played => "PLAYED",
             PadTone::Finished => "FINISHED",
@@ -39,7 +47,9 @@ impl PadTone {
     #[allow(dead_code)]
     pub fn server_name(self) -> &'static str {
         match self {
+            PadTone::Bookmarked => "Bookmarked",
             PadTone::Queued => "Backlog",
+            PadTone::Playing => "Playing",
             PadTone::Owned => "In Library",
             PadTone::Played => "Played",
             PadTone::Finished => "Finished",
@@ -51,7 +61,9 @@ impl PadTone {
             return None;
         }
         match name {
+            "Bookmarked" => Some(PadTone::Bookmarked),
             "Backlog" | "Queued" => Some(PadTone::Queued),
+            "Playing" => Some(PadTone::Playing),
             "In Library" => Some(PadTone::Owned),
             "Played" => Some(PadTone::Played),
             "Finished" => Some(PadTone::Finished),
@@ -61,11 +73,65 @@ impl PadTone {
 
     pub fn order(self) -> usize {
         match self {
-            PadTone::Queued => 0,
-            PadTone::Owned => 1,
-            PadTone::Played => 2,
-            PadTone::Finished => 3,
+            PadTone::Bookmarked => 0,
+            PadTone::Queued => 1,
+            PadTone::Playing => 2,
+            PadTone::Owned => 3,
+            PadTone::Played => 4,
+            PadTone::Finished => 5,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameMediaItem {
+    pub kind: String,
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl GameMediaItem {
+    pub fn is_image(&self) -> bool {
+        (self.kind == "screenshot" || self.kind == "artwork") && self.has_valid_id()
+    }
+
+    fn has_valid_id(&self) -> bool {
+        if self.id.starts_with("demo-shot://") {
+            return true;
+        }
+        !self.id.is_empty()
+            && self.id.len() <= 64
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    pub fn thumb_url(&self) -> Option<String> {
+        if !self.is_image() {
+            return None;
+        }
+        if self.id.starts_with("demo-shot://") {
+            return Some(self.id.clone());
+        }
+        Some(format!(
+            "https://images.igdb.com/igdb/image/upload/t_screenshot_med/{}.jpg",
+            self.id
+        ))
+    }
+
+    pub fn full_url(&self) -> Option<String> {
+        if !self.is_image() {
+            return None;
+        }
+        if self.id.starts_with("demo-shot://") {
+            return Some(self.id.clone());
+        }
+        Some(format!(
+            "https://images.igdb.com/igdb/image/upload/t_screenshot_huge/{}.jpg",
+            self.id
+        ))
     }
 }
 
@@ -507,8 +573,14 @@ impl LibraryStore {
         self.games_by_key.len()
     }
 
-    /// Games currently in progress (started and not finished), falling back to Queued or Played highlights.
+    /// Games currently in progress (Playing list, or started and not finished), falling back to Queued or Played highlights.
     pub fn hero_game(&self) -> Option<(Game, &'static str)> {
+        // 0. Built-in Playing list (latest Game List 6-item Pad)
+        if let Some(p) = self.list_by_tone(PadTone::Playing) {
+            if let Some(e) = p.entries.first() {
+                return Some((e.resolved_game(), "NOW PLAYING"));
+            }
+        }
         // 1. Currently playing (started_on set & !finished)
         let mut playing: Vec<&Game> = self
             .games_by_key
@@ -801,10 +873,12 @@ mod tests {
     #[test]
     fn library_store_orders_pad_and_mutates_cleanly() {
         let mut store = LibraryStore::from_payload(demo_library_payload());
-        assert_eq!(store.payload.lists[0].display_name(), "Queued");
-        assert_eq!(store.payload.lists[1].display_name(), "In Library");
-        assert_eq!(store.payload.lists[2].display_name(), "Played");
-        assert_eq!(store.payload.lists[3].display_name(), "Finished");
+        assert_eq!(store.payload.lists[0].display_name(), "Bookmarked");
+        assert_eq!(store.payload.lists[1].display_name(), "Queued");
+        assert_eq!(store.payload.lists[2].display_name(), "Playing");
+        assert_eq!(store.payload.lists[3].display_name(), "In Library");
+        assert_eq!(store.payload.lists[4].display_name(), "Played");
+        assert_eq!(store.payload.lists[5].display_name(), "Finished");
 
         let chrono = store
             .games_by_key

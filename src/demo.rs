@@ -1,5 +1,6 @@
 use crate::model::{
-    AccountInfo, Game, LibraryEntry, LibraryList, LibraryPayload, SearchFilter, SearchResult,
+    AccountInfo, Game, GameMediaItem, LibraryEntry, LibraryList, LibraryPayload, SearchFilter,
+    SearchResult,
 };
 
 /// Built-in retro-handheld showcase library for offline exploration & visual testing.
@@ -216,6 +217,33 @@ pub fn demo_library_payload() -> LibraryPayload {
         scope: Some("write".into()),
         lists: vec![
             LibraryList {
+                id: "list-bookmarked".into(),
+                name: "Bookmarked".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(11, "2026-12-22T18:00:00Z", None, None, false, None, None),
+                    entry(7, "2026-12-14T10:00:00Z", None, None, false, None, None),
+                ],
+            },
+            LibraryList {
+                id: "list-playing".into(),
+                name: "Playing".into(),
+                pinned: false,
+                built_in: true,
+                entries: vec![
+                    entry(
+                        2,
+                        "2026-12-20T18:00:00Z",
+                        Some("2026-12-19"),
+                        None,
+                        false,
+                        None,
+                        None,
+                    ),
+                ],
+            },
+            LibraryList {
                 id: "list-backlog".into(),
                 name: "Backlog".into(),
                 pinned: false,
@@ -388,4 +416,24 @@ pub fn demo_search(filter: &SearchFilter) -> SearchResult {
     }
     let total = games.len();
     SearchResult { total, games }
+}
+
+pub fn demo_media_for(_game: &Game) -> Vec<GameMediaItem> {
+    vec![
+        GameMediaItem {
+            kind: "screenshot".into(),
+            id: "demo-shot://1".into(),
+            label: "Screenshot 1".into(),
+        },
+        GameMediaItem {
+            kind: "screenshot".into(),
+            id: "demo-shot://2".into(),
+            label: "Screenshot 2".into(),
+        },
+        GameMediaItem {
+            kind: "artwork".into(),
+            id: "demo-shot://3".into(),
+            label: "Artwork 1".into(),
+        },
+    ]
 }

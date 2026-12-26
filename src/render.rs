@@ -58,9 +58,10 @@ pub fn render_app(app: &mut App, canvas: &mut Canvas) {
             pad_col,
             rating_col,
             action_col,
+            media_col,
         } => {
             render_game_detail(
-                app, canvas, &game, section, pad_col, rating_col, action_col, pulse,
+                app, canvas, &game, section, pad_col, rating_col, action_col, media_col, pulse,
             );
             canvas.clear_clip();
             render_top_bar_subpage(
@@ -69,7 +70,12 @@ pub fn render_app(app: &mut App, canvas: &mut Canvas) {
                 "Game Details",
                 game.primary_platform().unwrap_or(""),
             );
-            render_bottom_bar_game_detail(canvas, app.rom_index.best_match(&game).is_some());
+            let media_n = app.media_for(&game.key()).len();
+            render_bottom_bar_game_detail(
+                canvas,
+                app.rom_index.best_match(&game).is_some(),
+                media_n,
+            );
         }
     }
 
@@ -279,19 +285,17 @@ fn render_bottom_bar_list_detail(canvas: &mut Canvas, grid_view: bool, filtered:
     canvas.draw_button_hint(x, y, "B", if filtered { "Clear" } else { "Back" });
 }
 
-fn render_bottom_bar_game_detail(canvas: &mut Canvas, playable: bool) {
+fn render_bottom_bar_game_detail(canvas: &mut Canvas, playable: bool, media_count: usize) {
     render_bottom_bar_base(canvas);
     let y = SCREEN_H as f32 - BOTTOM_BAR_H + 7.0;
-    let mut x = 14.0;
-    x += canvas.draw_button_hint(x, y, "A", "Select") + 12.0;
-    x += canvas.draw_button_hint(
-        x,
-        y,
-        "START",
-        if playable { "Play Now" } else { "Find ROM" },
-    ) + 12.0;
-    x += canvas.draw_button_hint(x, y, "X", "Lists") + 12.0;
-    x += canvas.draw_button_hint(x, y, "Y", "Review") + 12.0;
+    let mut x = 12.0;
+    x += canvas.draw_button_hint(x, y, "A", "Select") + 10.0;
+    x += canvas.draw_button_hint(x, y, "START", if playable { "Play" } else { "Find ROM" }) + 10.0;
+    if media_count > 0 {
+        x += canvas.draw_button_hint(x, y, "R1", "Shots") + 10.0;
+    }
+    x += canvas.draw_button_hint(x, y, "X", "Lists") + 10.0;
+    x += canvas.draw_button_hint(x, y, "Y", "Review") + 10.0;
     canvas.draw_button_hint(x, y, "B", "Back");
 }
 
@@ -501,12 +505,17 @@ fn render_home(app: &mut App, canvas: &mut Canvas, pulse: f32) {
 
     let cards_y = pad_section_y + 19.0;
     let gap = 10.0;
-    let card_w = (cw - gap * 3.0) / 4.0;
-    let card_h = 94.0;
+    let pad_cols = 3usize;
+    let card_w = (cw - gap * (pad_cols - 1) as f32) / pad_cols as f32;
+    let card_h = 82.0;
+    let row_gap = 8.0;
 
     for (i, tone) in PadTone::ALL.iter().enumerate() {
-        let x = pad + i as f32 * (card_w + gap);
-        let focused = app.home_row == 1 && app.home_col == i;
+        let p_row = i / pad_cols;
+        let p_col = i % pad_cols;
+        let x = pad + p_col as f32 * (card_w + gap);
+        let y = cards_y + p_row as f32 * (card_h + row_gap);
+        let focused = (app.home_row == 1 + p_row) && app.home_col == p_col;
         let col = theme::pad_color(*tone);
         let count = app
             .store
@@ -516,7 +525,7 @@ fn render_home(app: &mut App, canvas: &mut Canvas, pulse: f32) {
 
         canvas.fill_round_rect(
             x,
-            cards_y,
+            y,
             card_w,
             card_h,
             12.0,
@@ -526,7 +535,7 @@ fn render_home(app: &mut App, canvas: &mut Canvas, pulse: f32) {
                 theme::SURFACE
             },
         );
-        canvas.fill_round_rect(x + 10.0, cards_y + 9.0, 28.0, 4.5, 2.25, col);
+        canvas.fill_round_rect(x + 11.0, y + 9.0, 30.0, 4.5, 2.25, col);
 
         if let Some(list) = app.store.list_by_tone(*tone) {
             let preview_games: Vec<Game> = list
@@ -536,47 +545,39 @@ fn render_home(app: &mut App, canvas: &mut Canvas, pulse: f32) {
                 .map(|e| e.resolved_game())
                 .collect();
             for (pi, g) in preview_games.iter().enumerate() {
-                let mx = (x + card_w - 36.0 - pi as f32 * 13.0) as i32;
-                let my = (cards_y + 10.0) as i32;
-                draw_mini_cover_sized(app, canvas, g, mx, my, 30, 40);
+                let mx = (x + card_w - 40.0 - pi as f32 * 14.0) as i32;
+                let my = (y + 10.0) as i32;
+                draw_mini_cover_sized(app, canvas, g, mx, my, 32, 42);
             }
         }
 
         canvas.draw_text(
             FontKind::Display,
             if lg { 24.0 } else { 22.0 },
-            x + 10.0,
-            cards_y + 20.0,
+            x + 11.0,
+            y + 20.0,
             &count.to_string(),
             theme::TEXT,
         );
         canvas.draw_text_ellipsis(
             FontKind::Display,
-            if lg { 14.5 } else { 13.0 },
-            x + 10.0,
-            cards_y + 54.0,
-            card_w - 18.0,
+            if lg { 15.0 } else { 13.5 },
+            x + 11.0,
+            y + 54.0,
+            card_w - 22.0,
             tone.display_name(),
             col,
         );
-        canvas.draw_text(
-            FontKind::SemiBold,
-            if lg { 11.5 } else { 10.0 },
-            x + 10.0,
-            cards_y + 73.0,
-            "Open list",
-            theme::MUTED,
-        );
 
         if focused {
-            draw_glow_frame(canvas, x, cards_y, card_w, card_h, 12.0, col, pulse);
+            draw_glow_frame(canvas, x, y, card_w, card_h, 12.0, col, pulse);
         } else {
-            canvas.stroke_round_rect(x, cards_y, card_w, card_h, 12.0, 1.0, theme::LINE);
+            canvas.stroke_round_rect(x, y, card_w, card_h, 12.0, 1.0, theme::LINE);
         }
     }
 
-    // Row 2: Collections
-    let cust_title_y = cards_y + card_h + 14.0;
+    // Row 3: Collections
+    let cust_title_y = cards_y + 2.0 * card_h + row_gap + 14.0;
     canvas.draw_text(
         FontKind::SemiBold,
         if lg { 12.5 } else { 11.5 },
@@ -611,7 +612,7 @@ fn render_home(app: &mut App, canvas: &mut Canvas, pulse: f32) {
 
     for i in 0..total_tiles {
         let x = pad + i as f32 * (tile_w + gap);
-        let focused = app.home_row == 2 && app.home_col == i;
+        let focused = app.home_row == 3 && app.home_col == i;
         if i < custom_lists.len() {
             let (_, ref name, count, pinned, ref thumbs) = custom_lists[i];
             let col = theme::custom_list_color(name);
@@ -722,7 +723,7 @@ fn render_home(app: &mut App, canvas: &mut Canvas, pulse: f32) {
         let card_h = if lg { 190.0 } else { 174.0 };
         for (i, game) in recent.iter().enumerate() {
             let x = pad + i as f32 * (card_w + gap);
-            let focused = app.home_row == 3 && app.home_col == i;
+            let focused = app.home_row == 4 && app.home_col == i;
             draw_game_grid_card(app, canvas, game, x, rec_y, card_w, card_h, focused, pulse);
         }
     }
@@ -1317,6 +1318,7 @@ fn render_game_detail(
     pad_col: usize,
     rating_col: usize,
     action_col: usize,
+    media_col: usize,
     pulse: f32,
 ) {
     let lg = app.config.large_text;
@@ -1553,11 +1555,11 @@ fn render_game_detail(
         gx += w + 6.0;
     }
 
-    // Section 0: THE PAD
-    let pad_y = gy + 26.0;
+    // Section 0: THE PAD (6-item 3x2 grid)
+    let pad_y = gy + 24.0;
     canvas.draw_text(
         FontKind::SemiBold,
-        if lg { 11.5 } else { 10.0 },
+        if lg { 11.0 } else { 10.0 },
         rx,
         pad_y,
         "THE PAD",
@@ -1567,12 +1569,16 @@ fn render_game_detail(
             theme::MUTED
         },
     );
-    let btn_y = pad_y + 16.0;
-    let gap = 7.0;
-    let bw = (rw - gap * 3.0) / 4.0;
-    let bh = 36.0;
+    let btn_y = pad_y + 14.0;
+    let gap = 6.0;
+    let bw = (rw - gap * 2.0) / 3.0;
+    let bh = 28.0;
+    let p_row_gap = 5.0;
     for (i, tone) in PadTone::ALL.iter().enumerate() {
-        let bx = rx + i as f32 * (bw + gap);
+        let pr = i / 3;
+        let pc = i % 3;
+        let bx = rx + pc as f32 * (bw + gap);
+        let by = btn_y + pr as f32 * (bh + p_row_gap);
         let active = st.pad_tones.contains(tone);
         let focused = section == 0 && pad_col == i;
         let col = theme::pad_color(*tone);
@@ -1582,7 +1588,7 @@ fn render_game_detail(
             theme::SURFACE_2.with_alpha(240)
         };
         let fg = if active { theme::ON_FILL } else { theme::TEXT };
-        canvas.fill_round_rect(bx, btn_y, bw, bh, 9.0, bg);
+        canvas.fill_round_rect(bx, by, bw, bh, 8.0, bg);
         let label = if active {
             format!("✓ {}", tone.display_name())
         } else {
@@ -1590,9 +1596,9 @@ fn render_game_detail(
         };
         canvas.draw_text_centered(
             FontKind::SemiBold,
-            if lg { 12.5 } else { 11.0 },
+            if lg { 12.0 } else { 11.0 },
             bx + bw * 0.5,
-            btn_y + 10.0,
+            by + 7.0,
             &label,
             fg,
         );
@@ -1600,10 +1606,10 @@ fn render_game_detail(
             draw_glow_frame(
                 canvas,
                 bx,
-                btn_y,
+                by,
                 bw,
                 bh,
-                9.0,
+                8.0,
                 if active {
                     Rgba::rgb(255, 255, 255)
                 } else {
@@ -1614,10 +1620,10 @@ fn render_game_detail(
         } else {
             canvas.stroke_round_rect(
                 bx,
-                btn_y,
+                by,
                 bw,
                 bh,
-                9.0,
+                8.0,
                 1.0,
                 if active { col } else { theme::LINE_2 },
             );
@@ -1625,10 +1631,10 @@ fn render_game_detail(
     }
 
     // Section 1: PERSONAL SCORE
-    let rate_y = btn_y + bh + 10.0;
+    let rate_y = btn_y + bh * 2.0 + p_row_gap + 8.0;
     canvas.draw_text(
         FontKind::SemiBold,
-        if lg { 11.5 } else { 10.0 },
+        if lg { 11.0 } else { 10.0 },
         rx,
         rate_y,
         "MY SCORE  (LEFT/RIGHT, A SAVE)",
@@ -1638,10 +1644,10 @@ fn render_game_detail(
             theme::MUTED
         },
     );
-    let rby = rate_y + 16.0;
+    let rby = rate_y + 14.0;
     let r_gap = 3.5;
     let r_w = (rw - r_gap * 11.0) / 12.0;
-    let r_h = 32.0;
+    let r_h = 27.0;
     for i in 0..12 {
         let bx = rx + i as f32 * (r_w + r_gap);
         let focused = section == 1 && rating_col == i;
@@ -1672,27 +1678,29 @@ fn render_game_detail(
         } else {
             theme::TEXT
         };
-        canvas.fill_round_rect(bx, rby, r_w, r_h, 7.0, bg);
+        canvas.fill_round_rect(bx, rby, r_w, r_h, 6.5, bg);
         canvas.draw_text_centered(
             FontKind::Mono,
-            if lg { 13.0 } else { 11.5 },
+            if lg { 12.5 } else { 11.5 },
             bx + r_w * 0.5,
-            rby + 8.5,
+            rby + 6.5,
             &label,
             fg,
         );
         if focused {
-            draw_glow_frame(canvas, bx, rby, r_w, r_h, 7.0, theme::FOCUS, pulse);
+            draw_glow_frame(canvas, bx, rby, r_w, r_h, 6.5, theme::FOCUS, pulse);
         } else {
-            canvas.stroke_round_rect(bx, rby, r_w, r_h, 7.0, 1.0, theme::LINE);
+            canvas.stroke_round_rect(bx, rby, r_w, r_h, 6.5, 1.0, theme::LINE);
         }
     }
 
     // Section 2: PLAY & ACTIONS ROW
-    let act_y = rby + r_h + 10.0;
+    let media_items = app.media_for(&game.key()).to_vec();
+    let media_loading = app.media_loading.contains(&game.key());
+    let act_y = rby + r_h + 8.0;
     canvas.draw_text(
         FontKind::SemiBold,
-        if lg { 11.5 } else { 10.0 },
+        if lg { 11.0 } else { 10.0 },
         rx,
         act_y,
         "LAUNCH & MANAGE",
@@ -1702,7 +1710,7 @@ fn render_game_detail(
             theme::MUTED
         },
     );
-    let aby = act_y + 16.0;
+    let aby = act_y + 14.0;
     let custom_memberships = app
         .store
         .custom_lists()
@@ -1713,26 +1721,27 @@ fn render_game_detail(
         Some(m) => format!("▶ Play {}", m.rom.system_label),
         None => "Find ROM".to_string(),
     };
-    let progress_label = if st.finished {
-        "Undo Fin"
+    let second_label = if !media_items.is_empty() {
+        format!("Shots ({})", media_items.len())
+    } else if st.finished {
+        "Undo Fin".into()
     } else if st.started_on.is_some() {
-        "Finish"
+        "Finish".into()
     } else {
-        "Start"
+        "Start".into()
     };
     let actions = [
         play_label,
-        progress_label.to_string(),
+        second_label,
         format!("Lists ({custom_memberships})"),
         if st.review_text.is_some() {
-            "Review ✓"
+            "Review ✓".into()
         } else {
-            "Review"
-        }
-        .to_string(),
+            "About".into()
+        },
     ];
     let abw = (rw - gap * 3.0) / 4.0;
-    let abh = 35.0;
+    let abh = 31.0;
     for (i, label) in actions.iter().enumerate() {
         let bx = rx + i as f32 * (abw + gap);
         let focused = section == 2 && action_col == i;
@@ -1751,12 +1760,12 @@ fn render_game_detail(
         } else {
             theme::TEXT
         };
-        canvas.fill_round_rect(bx, aby, abw, abh, 9.0, bg);
+        canvas.fill_round_rect(bx, aby, abw, abh, 8.0, bg);
         canvas.draw_text_centered(
             FontKind::SemiBold,
-            if lg { 12.5 } else { 11.0 },
+            if lg { 12.0 } else { 11.0 },
             bx + abw * 0.5,
-            aby + 10.0,
+            aby + 8.5,
             label,
             fg,
         );
@@ -1767,7 +1776,7 @@ fn render_game_detail(
                 aby,
                 abw,
                 abh,
-                9.0,
+                8.0,
                 if is_play_ready {
                     Rgba::rgb(255, 255, 255)
                 } else {
@@ -1781,7 +1790,7 @@ fn render_game_detail(
                 aby,
                 abw,
                 abh,
-                9.0,
+                8.0,
                 1.0,
                 if is_play_ready {
                     theme::FINISHED
@@ -1792,38 +1801,118 @@ fn render_game_detail(
         }
     }
 
-    // Section 3: Summary / Review card
-    let card_y = aby + abh + 10.0;
-    let card_h = (CONTENT_Y + CONTENT_H - 8.0 - card_y).max(58.0);
+    // Section 3: IGDB Game Screenshots Strip (or About / Review fallback)
+    let card_y = aby + abh + 8.0;
+    let card_h = (CONTENT_Y + CONTENT_H - 8.0 - card_y).max(74.0);
     let focused = section == 3;
     canvas.fill_round_rect(rx, card_y, rw, card_h, 11.0, theme::SURFACE.with_alpha(238));
-    if let Some(ref rev) = st.review_text {
+
+    if !media_items.is_empty() {
+        let header = format!("GAME SCREENSHOTS ({})  •  A TO EXPAND", media_items.len());
         canvas.draw_text(
             FontKind::SemiBold,
-            if lg { 11.5 } else { 10.0 },
+            if lg { 11.0 } else { 10.0 },
+            rx + 10.0,
+            card_y + 6.0,
+            &header,
+            if focused {
+                theme::ACCENT_2
+            } else {
+                theme::MUTED
+            },
+        );
+        let strip_y = card_y + 22.0;
+        let strip_h = (card_h - 29.0).clamp(44.0, 82.0);
+        let t_gap = 8.0;
+        let visible = media_items.len().min(3);
+        let tw = (rw - 20.0 - t_gap * 2.0) / 3.0;
+
+        for (i, item) in media_items.iter().take(visible).enumerate() {
+            let tx = rx + 10.0 + i as f32 * (tw + t_gap);
+            let thumb_focused = focused && media_col == i;
+            canvas.fill_round_rect(tx, strip_y, tw, strip_h, 7.0, theme::BG_RAISED);
+            if let Some(url) = item.thumb_url() {
+                if let Some(mb) = app.images.get_media(&url) {
+                    let pm = mb.thumb.clone();
+                    canvas.draw_pixmap_rounded(
+                        &pm,
+                        tx as i32,
+                        strip_y as i32,
+                        tw as i32,
+                        strip_h as i32,
+                        7.0,
+                        1.0,
+                    );
+                } else {
+                    canvas.draw_text_centered(
+                        FontKind::SemiBold,
+                        10.5,
+                        tx + tw * 0.5,
+                        strip_y + strip_h * 0.4,
+                        "Loading...",
+                        theme::MUTED,
+                    );
+                }
+            }
+            if i == 2 && media_items.len() > 3 {
+                let extra = format!("+{}", media_items.len() - 3);
+                canvas.draw_pill(
+                    tx + tw - 36.0,
+                    strip_y + strip_h - 21.0,
+                    &extra,
+                    Rgba::rgba(11, 11, 16, 220),
+                    theme::TEXT,
+                    10.0,
+                );
+            }
+            if thumb_focused {
+                draw_glow_frame(canvas, tx, strip_y, tw, strip_h, 7.0, theme::FOCUS, pulse);
+            } else {
+                canvas.stroke_round_rect(tx, strip_y, tw, strip_h, 7.0, 1.0, theme::LINE_2);
+            }
+        }
+        if focused {
+            canvas.stroke_round_rect(rx, card_y, rw, card_h, 11.0, 1.5, theme::ACCENT_2);
+        } else {
+            canvas.stroke_round_rect(rx, card_y, rw, card_h, 11.0, 1.0, theme::LINE);
+        }
+    } else if let Some(ref rev) = st.review_text {
+        canvas.draw_text(
+            FontKind::SemiBold,
+            if lg { 11.0 } else { 10.0 },
             rx + 12.0,
-            card_y + 8.0,
+            card_y + 7.0,
             "YOUR REVIEW  (A TO READ)",
             theme::PLAYED,
         );
         canvas.draw_text_wrapped(
             FontKind::Regular,
-            if lg { 13.5 } else { 11.5 },
+            if lg { 13.0 } else { 11.5 },
             rx + 12.0,
-            card_y + 25.0,
+            card_y + 23.0,
             rw - 24.0,
             3,
-            if lg { 17.5 } else { 15.0 },
+            if lg { 16.5 } else { 15.0 },
             rev,
             theme::TEXT,
         );
+        if focused {
+            draw_glow_frame(canvas, rx, card_y, rw, card_h, 11.0, theme::FOCUS, pulse);
+        } else {
+            canvas.stroke_round_rect(rx, card_y, rw, card_h, 11.0, 1.0, theme::LINE);
+        }
     } else {
+        let lbl = if media_loading {
+            "LOADING SCREENSHOTS..."
+        } else {
+            "ABOUT  (A TO READ MORE)"
+        };
         canvas.draw_text(
             FontKind::SemiBold,
-            if lg { 11.5 } else { 10.0 },
+            if lg { 11.0 } else { 10.0 },
             rx + 12.0,
-            card_y + 8.0,
-            "ABOUT  (A TO READ MORE)",
+            card_y + 7.0,
+            lbl,
             theme::MUTED,
         );
         let text = if game.summary.is_empty() {
@@ -1833,20 +1922,20 @@ fn render_game_detail(
         };
         canvas.draw_text_wrapped(
             FontKind::Regular,
-            if lg { 13.5 } else { 11.5 },
+            if lg { 13.0 } else { 11.5 },
             rx + 12.0,
-            card_y + 25.0,
+            card_y + 23.0,
             rw - 24.0,
             3,
-            if lg { 17.5 } else { 15.0 },
+            if lg { 16.5 } else { 15.0 },
             text,
             theme::TEXT_2,
         );
-    }
-    if focused {
-        draw_glow_frame(canvas, rx, card_y, rw, card_h, 11.0, theme::FOCUS, pulse);
-    } else {
-        canvas.stroke_round_rect(rx, card_y, rw, card_h, 11.0, 1.0, theme::LINE);
+        if focused {
+            draw_glow_frame(canvas, rx, card_y, rw, card_h, 11.0, theme::FOCUS, pulse);
+        } else {
+            canvas.stroke_round_rect(rx, card_y, rw, card_h, 11.0, 1.0, theme::LINE);
+        }
     }
 }
 
@@ -2533,10 +2622,10 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                 .map(|l| !l.built_in)
                 .unwrap_or(false);
 
-            let mw = 424.0;
-            let rows = if has_remove { 9 } else { 8 };
+            let mw = 428.0;
+            let visible_rows = 8usize;
             let row_step = 36.0;
-            let mh = 76.0 + rows as f32 * row_step + 36.0;
+            let mh = 76.0 + visible_rows as f32 * row_step + 36.0;
             let mx = (SCREEN_W as f32 - mw) * 0.5;
             let my = (SCREEN_H as f32 - mh) * 0.5;
 
@@ -2562,6 +2651,7 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                 theme::ACCENT_2,
             );
 
+            let media_n = app.media_for(&game.key()).len();
             let mut items: Vec<(String, String, Rgba)> = Vec::new();
             items.push(match rom_match {
                 Some(ref m) => (
@@ -2596,6 +2686,15 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                 r_label,
                 st.rating.map(theme::rating_color).unwrap_or(theme::MUTED),
             ));
+            items.push((
+                "Game Screenshots".into(),
+                if media_n > 0 {
+                    format!("{media_n} imgs")
+                } else {
+                    "View".into()
+                },
+                theme::PLAYING,
+            ));
             items.push(("Custom Lists...".into(), "Manage".into(), theme::ACCENT_2));
             items.push(("Open Full Details".into(), "View".into(), theme::TEXT_2));
             if has_remove {
@@ -2603,8 +2702,14 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
             }
 
             let ry0 = my + 68.0;
-            for (i, (label, badge, col)) in items.iter().enumerate() {
-                let y = ry0 + i as f32 * row_step;
+            let start = selected.saturating_sub(visible_rows - 1);
+            for slot in 0..visible_rows {
+                let i = start + slot;
+                if i >= items.len() {
+                    break;
+                }
+                let (ref label, ref badge, col) = items[i];
+                let y = ry0 + slot as f32 * row_step;
                 let focused = i == *selected;
                 let bg = if i == 0 && rom_match.is_some() && !focused {
                     theme::FINISHED.with_alpha(28)
@@ -2620,7 +2725,7 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                     mx + 26.0,
                     y + 7.5,
                     label,
-                    if i == 8 {
+                    if i == 11 {
                         theme::LOW
                     } else if i == 0 && rom_match.is_some() {
                         theme::FINISHED
@@ -2635,7 +2740,7 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
                     mx + mw - bw - 26.0,
                     y + 9.0,
                     badge,
-                    *col,
+                    col,
                 );
                 if focused {
                     draw_glow_frame(
@@ -3024,6 +3129,128 @@ fn render_modal(app: &mut App, canvas: &mut Canvas, modal: &Modal, pulse: f32) {
             let mut fx = mx + 20.0;
             fx += canvas.draw_button_hint(fx, fy, "A", "Edit Review") + 14.0;
             fx += canvas.draw_button_hint(fx, fy, "U/D", "Scroll") + 14.0;
+            canvas.draw_button_hint(fx, fy, "B", "Close");
+        }
+        Modal::MediaGallery { game, items, index } => {
+            canvas.fill_rect(
+                0.0,
+                0.0,
+                SCREEN_W as f32,
+                SCREEN_H as f32,
+                Rgba::rgba(7, 7, 12, 246),
+            );
+            if items.is_empty() {
+                return;
+            }
+            let idx = (*index).min(items.len() - 1);
+            let cur = &items[idx];
+
+            // Pre-warm adjacent screenshot so flipping is instant
+            if items.len() > 1 {
+                let next_i = (idx + 1) % items.len();
+                if let Some(u) = items[next_i].full_url() {
+                    let _ = app.images.get_media(&u);
+                }
+            }
+
+            // Header bar
+            canvas.fill_rect(0.0, 0.0, SCREEN_W as f32, 42.0, theme::BG_RAISED);
+            canvas.fill_rect(0.0, 41.0, SCREEN_W as f32, 1.0, theme::LINE);
+            canvas.draw_text_ellipsis(
+                FontKind::Display,
+                16.5,
+                16.0,
+                11.0,
+                390.0,
+                &game.name,
+                theme::TEXT,
+            );
+            let counter = format!(
+                "{}  ({}/{})",
+                if cur.label.is_empty() {
+                    "Screenshot"
+                } else {
+                    &cur.label
+                },
+                idx + 1,
+                items.len()
+            );
+            let cw = canvas.measure_text(FontKind::SemiBold, 12.0, &counter) + 20.0;
+            let cx = SCREEN_W as f32 - cw - 14.0;
+            canvas.fill_round_rect(cx, 10.0, cw, 22.0, 11.0, theme::SURFACE_2);
+            canvas.draw_text_centered(
+                FontKind::SemiBold,
+                12.0,
+                cx + cw * 0.5,
+                13.5,
+                &counter,
+                theme::ACCENT_2,
+            );
+
+            // Centered aspect-preserved full screenshot
+            let area_y = 52.0;
+            let area_h = 368.0;
+            if let Some(url) = cur.full_url() {
+                if let Some(mb) = app.images.get_media(&url) {
+                    let pm = mb.full.clone();
+                    let iw = pm.width() as f32;
+                    let ih = pm.height() as f32;
+                    let scale = (604.0 / iw).min(area_h / ih).min(2.0);
+                    let dw = (iw * scale).round();
+                    let dh = (ih * scale).round();
+                    let dx = ((SCREEN_W as f32 - dw) * 0.5).round();
+                    let dy = (area_y + (area_h - dh) * 0.5).round();
+                    canvas.draw_pixmap_rounded(
+                        &pm, dx as i32, dy as i32, dw as i32, dh as i32, 10.0, 1.0,
+                    );
+                    canvas.stroke_round_rect(
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        10.0,
+                        1.5,
+                        Rgba::rgba(255, 255, 255, 42),
+                    );
+                } else {
+                    canvas.fill_round_rect(70.0, 120.0, 500.0, 230.0, 14.0, theme::SURFACE);
+                    canvas.stroke_round_rect(70.0, 120.0, 500.0, 230.0, 14.0, 1.0, theme::LINE_2);
+                    canvas.draw_text_centered(
+                        FontKind::Display,
+                        17.0,
+                        SCREEN_W as f32 * 0.5,
+                        220.0,
+                        "Loading screenshot...",
+                        theme::TEXT_2,
+                    );
+                }
+            }
+
+            // Pagination dots
+            let dot_count = items.len().min(12);
+            let dot_step = 13.0;
+            let dots_w = (dot_count.saturating_sub(1)) as f32 * dot_step;
+            let dot_x0 = (SCREEN_W as f32 - dots_w) * 0.5;
+            for i in 0..dot_count {
+                let active = i == (idx % dot_count);
+                canvas.fill_circle(
+                    dot_x0 + i as f32 * dot_step,
+                    432.0,
+                    if active { 4.5 } else { 2.8 },
+                    if active {
+                        theme::ACCENT_2
+                    } else {
+                        theme::LINE_2
+                    },
+                );
+            }
+
+            // Bottom legend bar
+            render_bottom_bar_base(canvas);
+            let fy = SCREEN_H as f32 - BOTTOM_BAR_H + 7.0;
+            let mut fx = 16.0;
+            fx += canvas.draw_button_hint(fx, fy, "L/R", "Prev / Next") + 16.0;
+            fx += canvas.draw_button_hint(fx, fy, "L1/R1", "Cycle") + 16.0;
             canvas.draw_button_hint(fx, fy, "B", "Close");
         }
     }

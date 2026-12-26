@@ -53,8 +53,10 @@ pub const ACCENT_2: Rgba = Rgba::rgb(185, 166, 255);
 pub const FOCUS: Rgba = Rgba::rgb(168, 144, 255);
 pub const ON_FILL: Rgba = Rgba::rgb(18, 15, 12);
 
-// The Pad — Game List's four iconic built-in colors
+// The Pad — Game List's six iconic built-in colors
+pub const BOOKMARKED: Rgba = Rgba::rgb(255, 134, 188);
 pub const QUEUED: Rgba = Rgba::rgb(255, 197, 61);
+pub const PLAYING: Rgba = Rgba::rgb(70, 219, 230);
 pub const OWNED: Rgba = Rgba::rgb(92, 176, 255);
 pub const PLAYED: Rgba = Rgba::rgb(183, 155, 255);
 pub const FINISHED: Rgba = Rgba::rgb(61, 220, 151);
@@ -66,7 +68,9 @@ pub const DANGER: Rgba = Rgba::rgb(218, 68, 56);
 
 pub fn pad_color(tone: PadTone) -> Rgba {
     match tone {
+        PadTone::Bookmarked => BOOKMARKED,
         PadTone::Queued => QUEUED,
+        PadTone::Playing => PLAYING,
         PadTone::Owned => OWNED,
         PadTone::Played => PLAYED,
         PadTone::Finished => FINISHED,
